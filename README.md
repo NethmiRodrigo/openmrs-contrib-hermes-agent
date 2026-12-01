@@ -6,7 +6,7 @@ providers and MCP integrations such as Jira and Confluence); each agent holds on
 and its own Slack tokens. Everything an agent runs (its terminal, file tools, and code execution)
 runs in its own workspace container, which holds none of those. A `github-token` service hands out
 short-lived GitHub App tokens, and an on-demand admin container manages agents. A `reviewer` agent
-reviews pull requests when GitHub's webhook starts it (see [PR reviewer](#pr-reviewer)).
+reviews pull requests that GitHub's webhook reports (see [PR reviewer](#pr-reviewer)).
 
 ```
                     agents network (internet egress)
@@ -25,7 +25,7 @@ reviews pull requests when GitHub's webhook starts it (see [PR reviewer](#pr-rev
  │ (GitHub only)    │           checks grants via litellm /key/info
  └──────────────────┘ ── workspace-egress ──▶ github.com, Maven Central, npm, ...
 
- GitHub ── webhook, HTTP :8644 (signed) ──▶ agent-reviewer ──▶ workspace-reviewer (browser)
+ GitHub ── webhook, HTTP :8644 (signed) ──▶ agent-reviewer ── Kanban task ──▶ review ──▶ workspace-reviewer
                                             └─ github_review token ─▶ github-token ─▶ one PR review
 ```
 
@@ -59,7 +59,9 @@ reviews pull requests when GitHub's webhook starts it (see [PR reviewer](#pr-rev
   calls. Over budget, LiteLLM refuses requests until the 1st (UTC).
 - **GitHub access is per level, with short-lived tokens.** `github-token/levels.json` defines each
   level's permissions and optional repository limit: `github_read`, `github_pr` (push branches,
-  open pull requests), and `github_review` (post pull request reviews; agent keys only). Each level should have its own GitHub App, installed only where needed.
+  open pull requests), and `github_review` (post pull request reviews; agent keys only). Each level should have its own GitHub App, installed only where needed,
+  except a level with `app`, which uses another level's App and credentials with fewer
+  permissions: `github_review` uses `github_pr`'s.
   - `gh` in the workspace asks `github-token` for a token on every run, sending the workspace's key.
     `github-token` checks the key with LiteLLM and issues a token only for a level in its
     `github_levels` metadata. Revoked keys get nothing; grant changes apply within a minute.
@@ -73,10 +75,11 @@ reviews pull requests when GitHub's webhook starts it (see [PR reviewer](#pr-rev
     any pull request. Pushes to `apollo/*` run workflows that trigger on every branch, so check none
     pass secrets to build steps. Never give the App the Workflows permission.
   - **`github_review` is limited to one review by the reviewer's plugin, not by GitHub.** GitHub has
-    no comment-only permission, so the App (Pull requests write, three repositories, no Contents)
+    no comment-only permission, so its token (Pull requests write, three repositories, no Contents)
     can also edit or close pull requests there. Only the `github-review` plugin limits the reviewer to
-    one COMMENT review on the run's bound PR and head commit. `github-token` issues the level only to
-    agent keys (never workspace keys).
+    one COMMENT review on its task's PR and head commit. `github-token` issues the level only to
+    agent keys (never workspace keys). It uses `github_pr`'s App, so that App must be installed on
+    the three repositories.
 - **MCP access is per server.** Each server in `litellm/config.yaml` has its own credential, and
   each key lists the servers it may use. Name servers `<integration>_<level>` with a separately
   scoped key each (e.g. `atlassian_read`, `atlassian_jira_write`, `atlassian_confluence_write`). 
@@ -92,7 +95,7 @@ reviews pull requests when GitHub's webhook starts it (see [PR reviewer](#pr-rev
 
 Each agent `<name>` has a `workspace-<name>` container (`workspace/`), which Hermes logs in to over
 SSH as an unprivileged user. It has JDKs 8, 11, 17, and 21, Maven, Node with Yarn and pnpm, git,
-and `gh`.
+`gh`, and Chromium with `agent-browser`.
 
 - **No agent secrets.** It holds its own SSH host key and a *workspace key*: a LiteLLM key that
   may only call `/key/info` (no models, no MCP servers) and carries the agent's GitHub grants.
@@ -110,62 +113,55 @@ and `gh`.
   removed. Tell that agent in its `SOUL.md` that its workspace isn't wiped.
 - **Accepted risks.** Until the next reset, a malicious build's processes and files can tamper with
   later work in that workspace. Hermes copies skills to the workspace and back, so code there could
-  plant a skill that appears in later prompts. The reviewer's skills are a read-only mount, so this
-  can't happen to it (tested: a changed skill file and a new file next to it don't come back).
+  plant a skill that appears in later prompts. The reviewer's own skill is in the image, owned by root,
+  and its reviews load it by its plugin name, so a planted skill can't replace it (tested: a
+  planted skill comes back to the reviewer's skills, but never reaches a review's prompt).
 
 ### PR reviewer
 
 The `reviewer` agent reviews pull requests in `openmrs-esm-patient-chart`,
 `openmrs-esm-patient-management`, and `openmrs-core`. GitHub's `pull_request` webhook (opened,
 ready for review, or new commits; not drafts or bots) hits a signed route on the agent. Once a PR
-has had no event for 15 minutes (or an hour after its first), the route starts one run, for the
-newest commit. The run checks the PR out in `workspace-reviewer`, builds and tests it and opens its
-UI in a browser if the diff looks safe to build, and posts one COMMENT review.
+has had no event for 15 minutes (or an hour after its first), the `github-review` plugin turns the
+newest event into a task on the agent's Kanban board, and the gateway's Kanban dispatcher runs it as
+a review: a separate Hermes process that checks the PR out in its own directory in
+`workspace-reviewer`, builds and tests it and opens its UI in a browser if the diff looks safe to
+build, posts one COMMENT review, and marks the task done.
 
 - **Config and tools.** Its managed config (`hermes/reviewer/config.yaml`, read-only) turns off tool
   search (plugin tools are listed directly), memory, background review, the curator, and all MCP
-  servers. Its skills (`hermes/reviewer/skills`) are a read-only mount, so `hermes skills list`
-  fails for it. The `github-review` plugin gives it `prepare_workspace` and `post_pr_review`, and
-  blocks a review's other tool calls until `prepare_workspace` has given it the workspace, and after
-  another review has taken the workspace from it.
+  servers, and sets the Kanban dispatcher. The plugin (`hermes/image/plugins/github-review`), with
+  its `pr-review` skill, is in the Hermes image, owned by root; only the reviewer's config enables
+  it. A review has the terminal, file tools, `post_pr_review`, and, of
+  the Kanban tools, only those that show, finish, or heartbeat its own task.
 - **Profile.** `agent-reviewer` and `workspace-reviewer` are in the `reviewer` Compose profile, so a
   plain `docker compose up -d` doesn't start them. Commands that should include them, such as the
   update steps in [Upgrading](#upgrading), need `--profile reviewer` or `COMPOSE_PROFILES=reviewer`.
-- **One review at a time.** `prepare_workspace` resets the workspace and takes a lock. Waiting
-  reviews get it in the order they asked, each for up to 2 hours; a holder with no activity for 45
-  minutes loses it, and none keeps it over 3 hours. A failed run doesn't fire `on_session_end`, so
-  its lock is freed only once it goes stale and another review is waiting. `prepare_workspace` has
-  its own tool deadline of about 2 hours. It refuses a PR and commit already reviewed, a waiting
-  review whose PR has a newer commit queued, and, after asking GitHub with the `github_review`
-  token, a closed PR or one whose head moved (the new head is queued instead).
-- **Review queue.** The plugin keeps `/opt/data/github-review/queue.json`: one entry per PR, for its
-  newest commit. A bound run adds or replaces it; a posted review, a closed or draft PR, or a refusal
-  GitHub will repeat (a 422 not about a line, a 404) removes it; a run that ends without one gives
-  it back. A run that failed on a model error never ends that way, so its entry is free again after
-  45 minutes without a model request or tool result (or at once if the agent restarts). After three
-  runs it is dropped with a warning in the agent's log.
-  The `review-queue` cron job (see [PR reviewer setup](#pr-reviewer-setup)) runs every 15 minutes
-  and reviews the oldest entry no live run has: one left by a restart, a 2-hour wait that ran out,
-  or a failed run. Its wake script (`hermes/reviewer/scripts`, read-only) skips the model when no
-  entry is free, so an empty queue costs nothing. The job runs in the gateway's process, so it
-  shares the lock (not under systemd, where Hermes would start it as a separate process).
-- **Browser.** Only `openmrsinfra/hermes-workspace-reviewer` (the `reviewer` stage of
-  `workspace/Dockerfile`) has Chromium and `agent-browser`. Chromium is pinned to a build from a
-  `debian-security` snapshot; bump the pin periodically (see the Dockerfile) so it isn't behind
-  security fixes.
+- **Kanban.** Each task is one PR commit (its idempotency key is `<repo>#<number>@<sha>`). Only the
+  newest commit is reviewed: before it queues one, the plugin asks GitHub (with the `github_review`
+  token) whether the PR is open and that commit is its head, and ignores the event if not. A commit
+  that was on the board before, archived or not, adds nothing. So a resent event changes nothing. A
+  newer commit archives the PR's earlier task, and stops it if it runs. If GitHub can't be asked,
+  the event is queued anyway. Up to two reviews run at
+  once (`kanban.max_in_progress`). The plugin runs each review's terminal and file tools in
+  `/work/kanban/<task id>` in the shared workspace, not in `terminal.cwd`. A review that runs over
+  2 hours is stopped and queued again; after two failures the task is blocked. Kanban runs a task
+  again after a crash, so the plugin records each review before it posts
+  (`/opt/data/github-review/posted/`) and never posts twice for one commit.
+  Look at the board with `bin/agent reviewer kanban list`.
 - **Accepted risks.**
   - Webhook events arrive over plain HTTP, so anyone on the network path can read them (public PR
     data). The secret is never sent, only a signature over the body. The signature doesn't cover the
-    delivery ID, so a captured body can be resent; each resend can start a run. If the first review
-    of that PR and commit is done, `prepare_workspace` refuses the resend at once. If it still runs,
-    the resend waits in `prepare_workspace` (up to 2 hours) and is refused when it gets the
-    workspace. Hermes limits each route to 30 requests a minute.
-  - Events in a PR's 15-minute coalesce window are held in memory. A restart starts their review at
-    once, but a hard kill of the agent loses them; that PR is reviewed only after its next event.
+    delivery ID, so a captured body can be resent; a resend adds nothing to the board. Hermes limits
+    each route to 30 requests a minute.
+  - Events in a PR's 15-minute coalesce window are held in memory. A restart queues them at once,
+    but a hard kill of the agent loses them; that PR is reviewed only after its next event.
   - The Hermes webhook server on 8644 is reachable from the internet and from every workspace on
     the `workspaces` network. Every route needs a valid signature.
-  - The reviewer's Maven and npm cache (`reviewer-cache`) survives resets, so a PR build can poison
-    it for later reviews.
+  - Reviews that run at once share the workspace, its processes, and its files: a malicious build
+    in one can tamper with another review's checkout. They also share the reviewer's Maven and npm
+    cache (`reviewer-cache`), which survives resets, so a PR build can poison it for later reviews.
+  - A review's directory stays in the workspace until the workspace goes idle and resets.
   - Files a PR build writes next to the cache files Hermes syncs to the workspace can come back into
     the agent's `/opt/data/cache` and go to the next review's workspace. They are data there;
     nothing runs them.
@@ -173,8 +169,8 @@ UI in a browser if the diff looks safe to build, and posts one COMMENT review.
   - `github_review` can also edit or close PRs in the three repositories (see
     [Security model](#security-model)).
 - **Repository list.** It is in three places: `github-token/levels.json`, `ALLOWED_REPOS` in
-  `hermes/plugins/github-review/__init__.py`, and the route filter in `hermes/reviewer/config.yaml`.
-  Change all three together.
+  `hermes/image/plugins/github-review/__init__.py`, and the route filter in
+  `hermes/reviewer/config.yaml`. Change all three together.
 
 ### Data retention
 
@@ -279,33 +275,22 @@ LiteLLM's admin UI is at http://127.0.0.1:4000/ui (host-only); log in with the m
 
 ### PR reviewer setup
 
-Optional; needs the `github_read` App from step 4 above.
+Optional; needs the `github_read` and `github_pr` Apps from step 4 above, with `github_pr`'s App
+also installed on the three repositories.
 
-1. **GitHub App:** create "Apollo Review" with Repository permissions Pull requests Read and write
-   (GitHub adds Metadata read) and no Contents: the reviewer reads code with `github_read`.
-   Webhook URL `http://<server address>:8644/webhooks/github-pr`, secret from step 3, event
-   "Pull request". Install it only on the three repositories.
-2. **Secrets:** add the App's `GITHUB_REVIEW_*` values to `secrets/github-app.env` (see the example).
-3. **Create the agent and secret:**
+1. **Create the agent and secret:**
    ```sh
    bin/admin agent add reviewer --github github_read,github_review --budget <USD>
    bin/admin agent webhook reviewer     # prints the webhook secret once
    ```
-   Paste the secret into the App.
-4. **Start:** open port 8644 in the server's firewall, then
+2. **Webhook:** on `github_pr`'s App, set the webhook URL `http://<server address>:8644/webhooks/github-pr`,
+   the secret from step 1, and the event "Pull request".
+3. **Start:** open port 8644 in the server's firewall, then
    `docker compose --profile reviewer up -d agent-reviewer workspace-reviewer`. Later commands that
    should include the reviewer (such as the update in [Upgrading](#upgrading)) need
    `--profile reviewer`, or set `COMPOSE_PROFILES=reviewer` in `./.env`.
-5. **Review queue:** create the cron job that reviews what the webhook's runs left (the prompt must
-   contain `REVIEW-QUEUE-WORKER`; the plugin binds only those runs):
-   ```sh
-   bin/agent reviewer cron create --name review-queue --skill pr-review \
-     --script review-queue-check.py --deliver local 'every 15m' \
-     'REVIEW-QUEUE-WORKER: review the next pull request in the review queue.'
-   ```
-   It lives in the agent's data (`/opt/data/cron/jobs.json`), so it survives restarts and updates.
-6. **Test:** open a PR in one of the three repositories and watch
-   `docker compose logs -f agent-reviewer`. Its review starts 15 minutes after the last event.
+4. **Test:** open a PR in one of the three repositories and watch
+   `docker compose logs -f agent-reviewer`. Its task appears 15 minutes after the last event.
 
 ### Atlassian keys
 
@@ -439,7 +424,8 @@ digest of the tag's multi-platform index (`docker buildx imagetools inspect <ima
   reaches `onyx-api` through a route Onyx calls development-only (see `onyx-web`).
 - **Python:** the base image in the `admin/`, `github-token/`, and `workspace/` Dockerfiles.
 - **Workspace toolchain:** the JDK, Node, Maven, and GitHub CLI pins in `workspace/Dockerfile`.
-  The reviewer's Chromium pin (a `debian-security` snapshot) needs a periodic bump too.
+  The Chromium pin (a `debian-security` snapshot) needs a periodic bump too, so it isn't behind
+  security fixes.
 - **Postgres:** a major version also needs `pg_upgrade` or a dump and restore; the volume is
   mounted at `/var/lib/postgresql` so `pg_upgrade --link` works.
 
@@ -449,8 +435,7 @@ Never change `LITELLM_SALT_KEY` after first start: it encrypts credentials LiteL
 
 GitHub Actions publishes images for `linux/amd64` and `linux/arm64` to Docker Hub:
 `openmrsinfra/hermes` (`hermes/image`), `openmrsinfra/hermes-admin`,
-`openmrsinfra/hermes-github-token`, `openmrsinfra/hermes-workspace`, and
-`openmrsinfra/hermes-workspace-reviewer`.
+`openmrsinfra/hermes-github-token`, and `openmrsinfra/hermes-workspace`.
 
 - **Pushes to `main`** publish `:nightly` and `:<short sha>` once `tests/run.sh` passes. Pull
   requests only run the tests.
