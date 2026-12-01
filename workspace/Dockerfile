@@ -1,5 +1,6 @@
 # workspace: where an agent's commands run, over SSH (Hermes' `ssh` terminal backend), away from the
-# agent's tokens. Has JDKs 8, 11, 17, and 21, Maven, Node with Yarn and pnpm (via Corepack), and gh.
+# agent's tokens. Has JDKs 8, 11, 17, and 21, Maven, Node with Yarn and pnpm (via Corepack), gh,
+# and Chromium with agent-browser.
 #
 # Images are pinned by tag and digest. To update: a JDK or Node, its FROM line; Maven, MAVEN_VERSION
 # and MAVEN_SHA512 (from apache-maven-<version>-bin.tar.gz.sha512); gh, GH_VERSION and both checksums
@@ -25,7 +26,7 @@ ARG GH_SHA256_ARM64=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306
 COPY fetch_gh.py /fetch_gh.py
 RUN python3 /fetch_gh.py
 
-FROM python:3.12.15-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS workspace
+FROM python:3.12.15-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates curl openssh-server \
   && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
@@ -47,28 +48,16 @@ COPY gh /usr/local/bin/gh
 COPY gitconfig /etc/gitconfig
 RUN chmod 755 /usr/local/bin/gh && chmod 644 /etc/gitconfig
 
-# The agent's login user. Password "*", not useradd's "!", which sshd treats as locked even for keys.
-ARG WORKSPACE_UID=20000
-RUN groupadd -g "$WORKSPACE_UID" workspace \
-  && useradd -u "$WORKSPACE_UID" -g workspace -d /work/home -M -s /bin/bash workspace \
-  && usermod -p '*' workspace
-
-COPY supervisor.py /app/supervisor.py
-ENV PYTHONUNBUFFERED=1
-# Root, to run sshd and kill and clean up after the workspace user.
-ENTRYPOINT ["python", "/app/supervisor.py"]
-
-# The reviewer's workspace: the above plus Chromium and agent-browser, to check a PR's UI. Chromium
-# comes from a fixed snapshot of Debian's security archive, so the exact version stays installable
-# on amd64 and arm64 and isn't behind a security fix; chromium-common is pinned too, as the base
-# image's live trixie-security source may have a newer one. To update: a debian-security snapshot
-# timestamp whose trixie-security has the new version, and the version.
+# Chromium and agent-browser, so the agent can check a web UI. Chromium comes from a fixed snapshot
+# of Debian's security archive, so the exact version stays installable on amd64 and arm64 and isn't
+# behind a security fix; chromium-common is pinned too, as the base image's live trixie-security
+# source may have a newer one. To update: a debian-security snapshot timestamp whose trixie-security
+# has the new version, and the version.
 #
 # agent-browser's settings are in a wrapper because Docker's ENV doesn't reach SSH sessions (see
 # supervisor.py). Chromium runs without its own sandbox, which needs privileges the container drops;
 # the container is the sandbox. No version check: it calls Google and suggests `agent-browser
 # install`, which would download another browser.
-FROM workspace AS reviewer
 ARG CHROMIUM_SNAPSHOT=20261123T171314Z
 ARG CHROMIUM_VERSION=156.0.8078.108-1~deb13u1
 ARG AGENT_BROWSER_VERSION=0.43.0
@@ -86,3 +75,14 @@ RUN npm install -g --cache /tmp/npm-cache "agent-browser@$AGENT_BROWSER_VERSION"
     'exec /usr/local/lib/agent-browser "$@"' > /usr/local/bin/agent-browser \
   && chmod 755 /usr/local/bin/agent-browser \
   && agent-browser --version
+
+# The agent's login user. Password "*", not useradd's "!", which sshd treats as locked even for keys.
+ARG WORKSPACE_UID=20000
+RUN groupadd -g "$WORKSPACE_UID" workspace \
+  && useradd -u "$WORKSPACE_UID" -g workspace -d /work/home -M -s /bin/bash workspace \
+  && usermod -p '*' workspace
+
+COPY supervisor.py /app/supervisor.py
+ENV PYTHONUNBUFFERED=1
+# Root, to run sshd and kill and clean up after the workspace user.
+ENTRYPOINT ["python", "/app/supervisor.py"]

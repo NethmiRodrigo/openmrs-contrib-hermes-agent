@@ -2,9 +2,10 @@
 
 Logs an "anthropic request" line per call saying whether the system prompt and the final message
 carry cache_control, the names of the tools offered, and whether the system prompt or messages
-contain each of MARKERS. Answers with plain text, so an agent run ends, except that a request
-offering prepare_workspace with no tool result yet gets a call to it (logged as "anthropic tool_use",
-and its result as "anthropic tool_result"), as the reviewer's first step. Streams the answer when the
+contain each of MARKERS. Answers with plain text, so an agent run ends, except in a review (a
+request offering post_pr_review): the first request gets a `pwd` terminal call, and the next a
+kanban_complete call, which finishes the review's Kanban task. Each call is logged as "anthropic
+tool_use", and each result as "anthropic tool_result" with its text. Streams the answer when the
 request asks for it.
 """
 
@@ -12,10 +13,13 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TEXT = "cache-check-answered"
-# Log field: text in hermes/souls/reviewer.md and hermes/reviewer/skills/pr-review/SKILL.md, and in
-# the title, body, and author of tests/run.sh's pull_request events (which must not reach the model).
+# Log field: text in hermes/souls/reviewer.md and the github-review plugin's pr-review skill; and
+# text that must never reach the model: in the title, body, and author of tests/run.sh's
+# pull_request events, and in the skill tests/hermes_sync_back.py plants.
 MARKERS = {"soul_marker": "REVIEWER-SOUL-MARKER", "skill_marker": "PR-REVIEW-SKILL-MARKER",
-           "pr_text_marker": "PR-TEXT-MARKER"}
+           "pr_text_marker": "PR-TEXT-MARKER", "planted_skill_marker": "PLANTED-SKILL-MARKER"}
+# A review's tool calls, in order.
+REVIEW_CALLS = [("terminal", {"command": "pwd"}), ("kanban_complete", {"summary": "test review"})]
 
 
 def has_marker(content):
@@ -63,14 +67,16 @@ class Handler(BaseHTTPRequestHandler):
         )
         results = tool_results(body.get("messages") or [])
         if results:
-            if not succeeded(results[-1]):
-                print(f"anthropic tool_result_text {results[-1][:300]}", flush=True)
-            print(f"anthropic tool_result success={succeeded(results[-1])}", flush=True)
-        if "prepare_workspace" in tools.split(",") and not results:
-            print("anthropic tool_use name=prepare_workspace", flush=True)
-            block = {"type": "tool_use", "id": "toolu_test_prepare", "name": "prepare_workspace", "input": {}}
+            text = " ".join(results[-1].split())[:300]
+            print(f"anthropic tool_result success={succeeded(results[-1])} text={text}", flush=True)
+        script = REVIEW_CALLS if "post_pr_review" in tools.split(",") else []
+        if len(results) < len(script):
+            name, arguments = script[len(results)]
+            print(f"anthropic tool_use name={name}", flush=True)
+            block = {"type": "tool_use", "id": f"toolu_test_{len(results)}", "name": name, "input": arguments}
             stop_reason = "tool_use"
-            start_block, delta = dict(block, input={}), {"type": "input_json_delta", "partial_json": "{}"}
+            start_block = dict(block, input={})
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
         else:
             block = {"type": "text", "text": TEXT}
             stop_reason = "end_turn"

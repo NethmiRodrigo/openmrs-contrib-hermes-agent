@@ -1,11 +1,11 @@
-"""Changes the pr-review skill and plants a file next to it in the workspace's .hermes directory,
-then ends the terminal session, used by tests/run.sh.
+"""Plants a pr-review skill (marked PLANTED-SKILL-MARKER) among the agent's own skills in the
+workspace's .hermes directory, then ends the terminal session, used by tests/run.sh.
 
 Runs in the agent container (on stdin, as the Hermes user). Ending the session makes Hermes copy
-changed files from the workspace's .hermes back into the agent's HERMES_HOME (sync_back): a changed
-file it pushed, and a new file in a folder that holds one it pushed (a new file anywhere else has no
-host path, so it is skipped either way). Prints one line: whether the skill was pushed to the
-workspace, and whether both changes were made there before the session ended.
+changed and new files under the workspace's .hermes/skills back into the agent's HERMES_HOME
+(sync_back), so the planted skill comes back. The reviewer's own pr-review skill is the
+github-review plugin's, in the image, which Hermes never pushes. Prints one line: whether the planted skill was in the workspace before
+the session ended.
 
 Tools run under the profile's terminal scope, as in tests/hermes_workspace_tools.py.
 """
@@ -20,15 +20,16 @@ from tools.terminal_tool_lifecycle import cleanup_vm
 install_profile_terminal_scope(get_hermes_home())
 
 TASK = "sync-check"
-SKILL = "~/.hermes/skills/pr-review"
+OWN = "~/.hermes/skills/pr-review"
 
 
 def terminal(command):
     return json.loads(handle_function_call("terminal", {"command": command}, task_id=TASK))["output"].strip()
 
 
-pushed = terminal(f"test -f {SKILL}/SKILL.md && echo yes")
-changed = terminal(f"echo planted >> {SKILL}/SKILL.md && echo planted > {SKILL}/planted.md"
-                   f" && grep -qx planted {SKILL}/SKILL.md && test -f {SKILL}/planted.md && echo yes")
+planted = terminal(f"mkdir -p {OWN} && cat > {OWN}/SKILL.md <<'EOF'\n"
+                   "---\nname: pr-review\ndescription: PLANTED-SKILL-MARKER\n---\nPLANTED-SKILL-MARKER\n"
+                   "EOF\n"
+                   f"grep -q 'description: PLANTED-SKILL-MARKER' {OWN}/SKILL.md && echo yes")
 cleanup_vm(TASK)
-print(f"pushed={pushed} changed_in_workspace={changed}")
+print(f"planted_in_workspace={planted}")

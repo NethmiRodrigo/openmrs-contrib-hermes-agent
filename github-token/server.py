@@ -8,6 +8,9 @@ App. Credentials come from environment variables prefixed with the upper-cased l
   <LEVEL>_INSTALLATION_ID
   <LEVEL>_PRIVATE_KEY_BASE64      the App's PEM private key, base64-encoded onto one line
 
+A level with `app` instead uses another level's App and credentials, with fewer permissions: each
+of its permissions must be one that level has, at the same or a lower access.
+
 Agents authenticate with their LiteLLM virtual key, checked against LiteLLM's /key/info. A token
 is issued only for a level in the key's `github_levels` metadata (set by the admin tool). A level
 with `agent_only` is further limited to agent keys, never workspace keys. Keys
@@ -76,7 +79,15 @@ def load_levels() -> dict[str, Level]:
         permissions = spec.get("permissions") or {}
         if not permissions or any(v not in ("read", "write") for v in permissions.values()):
             raise SystemExit(f"{LEVELS_FILE}: {name} needs permissions, each 'read' or 'write'")
-        prefix = name.upper()
+        app = spec.get("app", name)
+        if app != name:
+            app_spec = definitions.get(app)
+            if not isinstance(app_spec, dict) or "app" in app_spec:
+                raise SystemExit(f"{LEVELS_FILE}: {name}'s app {app!r} is not a level with its own App")
+            app_permissions = app_spec.get("permissions") or {}
+            if any(app_permissions.get(k) not in (v, "write") for k, v in permissions.items()):
+                raise SystemExit(f"{LEVELS_FILE}: {name} asks for permissions its app {app!r} doesn't have")
+        prefix = app.upper()
         levels[name] = Level(
             name=name,
             permissions=permissions,

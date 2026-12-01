@@ -5,16 +5,15 @@ description: "Review one OpenMRS or O3 pull request with evidence, then post one
 
 # PR Review
 
-One webhook run reviews one pull request at one commit: the repository, number, and head commit in the review target line of the first message. Nobody answers questions during the run. The result is one public COMMENT review, posted with `post_pr_review`: the review body (see Review Body) plus one inline comment per finding (see Comment Voice). Your final text answer goes to the operators' log only.
+One Kanban task reviews one pull request at one commit: the repository, number, and head commit in the task's title and body. Nobody answers questions during the run. The result is one public COMMENT review, posted with `post_pr_review`: the review body (see Review Body) plus one inline comment per finding (see Comment Voice). Your final answer, the `kanban_complete` summary, goes to the operators only.
 
 Every finding passes the Finding Validation Gate before it is drafted, and high-stakes findings also pass Adversarial Verification. The checks for rarer kinds of change are in Reference Checks below; run a section when its trigger fires.
 
 ## Workflow
 
 1. Set up the target.
-    - Call `prepare_workspace`. If it fails, stop and answer with its error.
     - Read the pull request: `gh pr view <n> -R <repo> --json title,body,author,files,commits,headRefOid,baseRefName,labels,comments,reviews` and `gh pr diff <n> -R <repo>`. Read the inline review threads with `gh api repos/<repo>/pulls/<n>/comments`.
-    - Clone and check out the commit from the review target line, not the branch tip: `git clone --filter=blob:none https://github.com/<repo> ~/repos/<name>`, `git -C ~/repos/<name> fetch origin pull/<n>/head`, `git -C ~/repos/<name> worktree add ~/repos/<name>-pr<n> <sha>`.
+    - Clone and check out the commit from your task, not the branch tip, in your task's directory: `git clone --filter=blob:none https://github.com/<repo> repos/<name>`, `git -C repos/<name> fetch origin pull/<n>/head`, `git -C repos/<name> worktree add repos/<name>-pr<n> <sha>`.
     - Decide if the change is safe to build (see the SOUL). If it is not, do steps 2 to 4 and 6 to 8 from the diff and the code only, skip every install, build, test, and app run, and say so in the body's "Not covered" line.
     - Done when the head commit is checked out and the safe-to-build decision is made.
 
@@ -66,7 +65,7 @@ Every finding passes the Finding Validation Gate before it is drafted, and high-
     - **openmrs-core changes:** build with the JDK the branch's pom.xml and CI use, and run the affected modules' tests (`mvn -B -pl <module> -am test -Dtest=<Class>`; add `-Dsurefire.failIfNoSpecifiedTests=false` when `-am` pulls in modules without that class). Context-sensitive tests start Spring and Liquibase on an in-memory database, so they catch some wiring and changeset failures. The workspace has no database server and no OpenMRS SDK, so a full server start is not possible: say so in "Not covered" for any change to Spring wiring, module startup, or Liquibase changesets.
     - **REST changes:** the PR's own code does not run on dev3. Use dev3 only to learn how the current release behaves (the "before"), and prove the "after" with the PR's tests or a test you write.
     - For release-dependent changes, check the paired backend, distro, or module PR or version that makes the change safe. Keep merge order separate from code correctness (see Release Coordination Notes).
-    - **On any PR that changes what a user sees, run it.** A change to the data that a screen lists (a new filter, a changed request) counts, and a live API check does not replace a run of the app. Start `yarn openmrs develop --backend https://dev3.openmrs.org` in the changed package as a background process, wait until it prints its URL, log in through the login page (dev3's demo account, `admin` / `Admin123`), and drive the changed screen with agent-browser. Open menus, expand rows, submit forms: crashes that fire only on an interaction, and layout breaks in a borrowed component, are invisible to `tsc`, tests, and reading.
+    - **On any PR that changes what a user sees, run it.** A change to the data that a screen lists (a new filter, a changed request) counts, and a live API check does not replace a run of the app. Start `yarn openmrs develop --backend https://dev3.openmrs.org --port <port>` in the changed package as a background process, on a free port and with a browser session of your own (see the SOUL), wait until it prints its URL, log in through the login page (dev3's demo account, `admin` / `Admin123`), and drive the changed screen with agent-browser. When you are done, close the session and stop the dev server. Open menus, expand rows, submit forms: crashes that fire only on an interaction, and layout breaks in a borrowed component, are invisible to `tsc`, tests, and reading.
     - For layout and CSS findings, compare against dev3's own app (https://dev3.openmrs.org/openmrs/spa), which is the shipping build, not only the local dev server; the Carbon version can differ. Measure the rendered geometry rather than judge a screenshot.
     - Done when every surviving finding has concrete evidence (backend code, a test, a static code path, or UI behavior you saw), or is marked `not reproduced`.
 
@@ -79,7 +78,7 @@ Every finding passes the Finding Validation Gate before it is drafted, and high-
     - **Report the cause, not each symptom.** When two or more findings share one cause (the same config key, helper, or assumption), post the cause, on the line that needs the fix.
     - Write one inline comment per finding per Comment Voice, then the body per Review Body.
     - **Name the single point in one sentence before you write anything else.** That sentence plus the suggestion block is the comment.
-    - **Anchor each comment where the fix goes,** on the commit from the review target line. Prefer a line inside a diff hunk. For a point about a whole file (orphaned config keys, a dead export), anchor on the first changed line of the file. When the fix line is outside the diff, anchor on the nearest changed line in the same file and name the target line in the comment ("line 88 below"). Never drop a finding because its line is outside the diff.
+    - **Anchor each comment where the fix goes,** on the commit from your task. Prefer a line inside a diff hunk. For a point about a whole file (orphaned config keys, a dead export), anchor on the first changed line of the file. When the fix line is outside the diff, anchor on the nearest changed line in the same file and name the target line in the comment ("line 88 below"). Never drop a finding because its line is outside the diff.
     - **Design the anchor and the suggestion block together.** A suggestion block replaces exactly the lines from `start_line` to `line` (or `line` alone). Make the block valid for that range. Prefer the smallest insertion that carries the fix over replacing correct lines around it. A fix outside the anchored range goes in a plain fenced block, not a suggestion block.
     - **Proofread each block as code.** Copy the anchored lines verbatim and change only what the fix changes. Check for a dropped line-continuation token (a trailing `+`, `&&`, comma, or backslash) and for smart quotes. A committed suggestion goes straight into the branch.
     - **When the edits are not next to each other, do not force a suggestion block.** List the items in a plain fenced code block and name the files.
@@ -90,10 +89,10 @@ Every finding passes the Finding Validation Gate before it is drafted, and high-
 8. Check for staleness, then post.
     - Compare the head now (`gh pr view <n> -R <repo> --json headRefOid`) with the commit you reviewed. If it moved, diff `<reviewed>..<new head>` and drop every finding whose code the new commits changed or fixed. Keep the comments anchored to the reviewed commit; `post_pr_review` posts for that commit.
     - Call `post_pr_review` once, with the body and every inline comment: `[{path, line, side?, start_line?, body}]`. `side` is `RIGHT` (the default, the new version) or `LEFT` (a removed line).
-    - If GitHub refuses the review with a 422 about a line ("Line could not be resolved"), one comment's line is not in the diff. Move that comment to the nearest changed line in the same file, name the target line in its text, and call `post_pr_review` again. After any other failure, do not retry.
-    - Done when `post_pr_review` returns the review URL, or failed in a way that must not be retried.
+    - If GitHub refuses the review with a 422 about a line ("Line could not be resolved"), one comment's line is not in the diff. Move that comment to the nearest changed line in the same file, name the target line in its text, and call `post_pr_review` again. After any other failure, do what the error says.
+    - Done when `post_pr_review` returns the review URL, or its error says to call `kanban_complete` or `kanban_block`.
 
-9. Answer. Your final text goes to the operators' log. Give the review URL, each dropped finding with its reason in one line, and each record you created on dev3 (patient, visit, order, encounter) with its uuid.
+9. Finish the task. Call `kanban_complete` (or `kanban_block`, if the error of `post_pr_review` said so); its summary goes to the operators on the Kanban board. A run that ends with text and no such call is run again. In the summary, give the review URL, each dropped finding with its reason in one line, and each record you created on dev3 (patient, visit, order, encounter) with its uuid.
 
 ## Discussion Review Gate
 
@@ -273,9 +272,9 @@ Questions that senior OpenMRS maintainers ask, which the evidence-driven gates d
 Decide any claim about backend behavior by the mechanism that determines it, not by the frontend's TS types.
 
 1. State the claim as the smallest checkable assertion: "the `default` representation includes field X", "this property is creatable through POST", "the search supports filter Z".
-2. Find the handler. The frontend calls `/ws/rest/v1/<resource>`; grep for the `@Resource(` annotation with that path segment, usually under `omod/src/main/java/.../web/resources/`. Core and standard resources live in `openmrs-module-webservices.rest`, FHIR in `openmrs-module-fhir2`, domain resources in their owning module (queue endpoints in `openmrs-module-queue`). Clone the module blobless under ~/repos/.
+2. Find the handler. The frontend calls `/ws/rest/v1/<resource>`; grep for the `@Resource(` annotation with that path segment, usually under `omod/src/main/java/.../web/resources/`. Core and standard resources live in `openmrs-module-webservices.rest`, FHIR in `openmrs-module-fhir2`, domain resources in their owning module (queue endpoints in `openmrs-module-queue`). Clone the module blobless under repos/ in your task's directory.
 3. Read the handler in full: `getRepresentationDescription` for the fields per `DEFAULT`, `FULL`, and `REF`; `getCreatableProperties` and `getUpdatableProperties`; `@PropertyGetter` and `@PropertySetter`; `doSearch` and `doGetAll`; the validation path. A field missing from the TS type can still ship.
-4. When code reading leaves doubt, call dev3 with the request the frontend sends (same parameters and representation). Make a session cookie first, because basic auth on each request can fail: `curl -s -c ~/omrs.jar -u admin:Admin123 https://dev3.openmrs.org/openmrs/ws/rest/v1/session -o /dev/null`, then `curl -s -b ~/omrs.jar 'https://dev3.openmrs.org/openmrs/ws/rest/v1/...'`. Cut error bodies with `| head -c 500`.
+4. When code reading leaves doubt, call dev3 with the request the frontend sends (same parameters and representation). Make a session cookie first, because basic auth on each request can fail: `curl -s -c omrs.jar -u admin:Admin123 https://dev3.openmrs.org/openmrs/ws/rest/v1/session -o /dev/null` in your task's directory, then `curl -s -b omrs.jar 'https://dev3.openmrs.org/openmrs/ws/rest/v1/...'`. Cut error bodies with `| head -c 500`.
 5. Trust, in order: the live response for the exact representation, then the handler read in full, then the TS type (only for what the frontend expects). Keep confirmed facts and inferences apart.
 
 dev3 runs the current development builds of the modules, not this PR. For a form-schema claim, check the React engine (`openmrs-esm-form-engine-lib`), not the Angular one.

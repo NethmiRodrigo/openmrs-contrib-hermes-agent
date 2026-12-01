@@ -40,38 +40,30 @@
 #      tokens carry each level's permissions and repository limits, are reused, and need a valid,
 #      unrevoked key; the App key never reaches the agent or workspace; commits are authored as
 #      the bot.
-#  10. Workspaces: the default one has no browser; only the agent's key logs in, and the agent
-#      refuses a different host key; commands run as an unprivileged user on a read-only root
-#      filesystem, with each JDK; a branch and a pull request clone from a local git server; the
-#      workspace can't read its configuration or reach LiteLLM or Postgres, and holds no agent
-#      secrets; going idle kills its processes and deletes its files except the caches, or with
+#  10. Workspaces: the default one opens a page with agent-browser; only the agent's key logs in,
+#      and the agent refuses a different host key; commands run as an unprivileged user on a
+#      read-only root filesystem, with each JDK; a branch and a pull request clone from a local git
+#      server; the workspace can't read its configuration or reach LiteLLM or Postgres, and holds no
+#      agent secrets; going idle kills its processes and deletes its files except the caches, or with
 #      WORKSPACE_KEEP_FILES keeps /work, also across restarts. Then purging the agents removes all
 #      of their data.
-#  11. Reviewer: its services start with the managed config, plugin, skills, and SOUL.md mounted;
-#      its workspace opens a page with agent-browser over SSH;
-#      prepare_workspace resets the workspace, also the reset-request directory (the terminal still
-#      works after), for one review at a time, in the order they asked (a waiter takes the workspace
-#      from a holder with no heartbeat, not from a live one; a waiter whose PR has a newer commit
-#      queued stops), with its own longer tool deadline, only for an open PR whose head is still the
-#      bound commit (read from GitHub with the github_review token), never for a PR and commit
-#      already reviewed, and fails when the workspace is down or a planted ~/.bashrc fakes the
-#      reset over SSH; the workspace rejects a reset request that is a symlink; a compacted session keeps its binding and
-#      the workspace;
-#      post_pr_review posts one COMMENT review, with a github_review token, only for the PR and
-#      commit the webhook prompt bound the session to, only after the workspace is prepared, and
-#      once per session and per (repository, PR, commit); GitHub's 422 for a line leaves a retry
-#      possible, any other 422 says not to retry, a refused connection records nothing, and
-#      an unknown outcome (a 5xx, an unreadable answer) counts as posted. The github-pr webhook route
-#      needs a valid signature, starts a run only for a ready, human-authored PR to a listed
-#      repository, after its coalesce window and for the newest of a PR's commits in it, and gives the
-#      model the reviewer's SOUL.md, the pr-review skill, and exactly its own tools; the model's first
-#      call, prepare_workspace, resets the workspace. The review queue: a bound session queues its PR;
-#      a newer commit replaces the entry; a post, a closed or draft PR, or a refusal GitHub would
-#      repeat removes it; an entry is free again once its session's stamp is stale (a failed run) unless
-#      a heartbeat renews it, and is dropped after its third session without a review; an unbound
-#      review-queue session can't use tools; the wake script skips entries already reviewed. The review-queue cron job skips the model on an empty queue (its
-#      wake script), and otherwise its session, in the gateway's process, takes the oldest free entry
-#      (never one for an unlisted repository) and prepares the workspace.
+#  11. Reviewer: its services start with the managed config and SOUL.md mounted, and the plugin with
+#      its pr-review skill from the image, which the agent can't change; a skill planted through the
+#      workspace's sync_back comes back to the agent's own skills, but never reaches a review. The
+#      plugin turns a github-pr webhook event into one Kanban task per commit, only for an open
+#      PR's head on GitHub (a newer commit archives the older task; a resent or older one changes
+#      nothing), with the pr-review skill, and skips the route's agent run; other routes and platforms pass. post_pr_review posts one COMMENT
+#      review, with a github_review token, only in a worker of a task the plugin made, for that
+#      task's PR and commit, once per (repository, PR, commit), also across workers and at once;
+#      GitHub's 422 for a line leaves a retry possible, any other 422 says not to retry, a refused
+#      connection records nothing, and an unknown outcome (a 5xx, an unreadable answer) counts as
+#      posted. A worker can't reach other tasks' Kanban tools, and its terminal and file tools run
+#      in its own directory, which the first of them creates in the workspace. The github-pr route
+#      needs a valid signature, and queues a review only for a ready, human-authored PR to a listed
+#      repository, after its coalesce window and for the newest of a PR's commits in it; the
+#      dispatcher runs it as a worker that gets the reviewer's SOUL.md and the pr-review skill but
+#      not the PR's text, exactly its tools, and its own directory in the workspace, and finishes the
+#      task; two PRs' reviews run at once.
 #
 # Environment:
 #   COMPOSE            Compose command (default "docker compose"; e.g. "docker-compose")
@@ -268,7 +260,7 @@ openssl rsa -in "$TEST_WORK/github-app.pem" -pubout -out "$TEST_WORK/github-app.
 # All levels share the test App. The test-only github_test_write checks that write permissions
 # and repository limits reach GitHub and that grants are enforced per level.
 github_key_base64="$(base64 < "$TEST_WORK/github-app.pem" | tr -d '\n')"
-for prefix in GITHUB_READ GITHUB_PR GITHUB_REVIEW GITHUB_TEST_WRITE; do
+for prefix in GITHUB_READ GITHUB_PR GITHUB_TEST_WRITE; do
   echo "${prefix}_APP_ID=12345"
   echo "${prefix}_INSTALLATION_ID=67890"
   echo "${prefix}_PRIVATE_KEY_BASE64=$github_key_base64"
@@ -278,12 +270,19 @@ levels = json.load(open(sys.argv[1]))
 levels["github_test_write"] = {"permissions": {"contents": "write", "metadata": "read", "pull_requests": "write"},
                                "repositories": ["openmrs-test-repo"]}
 json.dump(levels, open(sys.argv[2], "w"), indent=2)' "$root/github-token/levels.json" "$TEST_WORK/github-levels.json"
-# The reviewer's managed config with a 5-second coalesce window (30 at most), so the webhook checks
-# don't wait 15 minutes. Everything else is the real file.
-sed -e 's/^\( *window_seconds:\) 900$/\1 5/' -e 's/^\( *max_wait_seconds:\) 3600$/\1 30/' \
-  "$root/hermes/reviewer/config.yaml" > "$TEST_WORK/reviewer-config.yaml"
-grep -q '^ *window_seconds: 5$' "$TEST_WORK/reviewer-config.yaml" ||
-  { echo "hermes/reviewer/config.yaml has no 'window_seconds: 900' for the tests to shorten" >&2; exit 1; }
+# The reviewer's managed config with a 5-second coalesce window (30 at most), and a dispatcher that
+# looks for ready tasks every 5 seconds, not 60, so the webhook checks don't wait. Everything else is
+# the real file.
+python3 - "$root/hermes/reviewer/config.yaml" "$TEST_WORK/reviewer-config.yaml" <<'PY'
+import sys
+config = open(sys.argv[1]).read()
+for old, new in (("  window_seconds: 900\n", "  window_seconds: 5\n"), ("  max_wait_seconds: 3600\n", "  max_wait_seconds: 30\n"),
+                 ("  max_in_progress: 2\n", "  max_in_progress: 2\n  dispatch_interval_seconds: 5\n")):
+    if config.count(old) != 1:
+        sys.exit(f"hermes/reviewer/config.yaml has no single {old.strip()!r} for the tests to change")
+    config = config.replace(old, new)
+open(sys.argv[2], "w").write(config)
+PY
 # The workspace's test repository: `main` and a pull request (refs/pull/7/head) that differ in one
 # file, served by fake-git, which allows partial clones as GitHub does.
 git -c init.defaultBranch=main init -q "$TEST_WORK/repo"
@@ -904,6 +903,24 @@ expect "an unknown key is refused (401)" "401" "$(token_request "sk-not-a-key" g
 expect "a revoked key is refused even though it had the grant (401)" "401" "$(token_request "$new_nobody_key" github_read)"
 expect "an unknown level is refused (404)" "404" "$(token_request "$reader_key" github_admin)"
 expect "github-token asked GitHub for exactly three tokens" "3" "$(log_count fake-github "^mint ")"
+# github_review uses github_pr's App, but is its own token, with its own permissions.
+expect_ok "agent edit writer adds github_pr" admin agent edit writer --github github_test_write,github_review,github_pr
+token_text() {
+  compose exec -T -e KEY="$1" -e LEVEL="$2" agent-default sh -c \
+    'curl -sf -H "Authorization: Bearer $KEY" "http://github-token:8080/token/$LEVEL"' || true
+}
+# github-token caches a key's grants for a minute, and the writer key was just used.
+pr_token=""
+for _ in $(seq 1 25); do
+  pr_token="$(token_text "$writer_key" github_pr)"
+  [ -n "$pr_token" ] && break
+  sleep 3
+done
+expect "github_pr and github_review tokens are separate, each minted with its own permissions" "different 1 1" \
+  "$([ -n "$pr_token" ] && [ "$pr_token" != "$(token_text "$writer_key" github_review)" ] && echo different || echo same) $(
+    log_count_fixed fake-github 'permissions={"contents":"write","metadata":"read","pull_requests":"write"} repositories=null') $(
+    log_count_fixed fake-github 'permissions={"metadata":"read","pull_requests":"write"} repositories=["openmrs-esm-patient-chart","openmrs-esm-patient-management","openmrs-core"]')"
+expect_ok "agent edit writer drops github_pr again" admin agent edit writer --github github_test_write,github_review
 # A line of the PEM and a stretch of its base64 form, from the middle where they're unique to
 # this key.
 github_key_markers="$(sed -n 5p "$TEST_WORK/github-app.pem")
@@ -920,8 +937,27 @@ expect "workspace environment and files hold no GitHub App key (markers, files)"
     rm /tmp/markers /tmp/workspace-env' || echo error)"
 
 echo "== 10. Workspaces"
-expect "workspace-default has no browser or agent-browser" "" \
-  "$(ws 'command -v agent-browser; command -v chromium; true' 2>&1)"
+# The github-review plugin is in every agent's image; only the reviewer's config enables it.
+expect "agent-default has the github-review plugin in its image, but doesn't load it" "present absent" \
+  "$(compose exec -T agent-default sh -c 'test -f /opt/hermes/plugins/github-review/__init__.py && echo present') $(
+    compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-default python -c '
+from hermes_cli.plugins import discover_plugins, get_plugin_manager
+discover_plugins()
+print("loaded" if any(p.manifest.name == "github-review" and p.enabled for p in get_plugin_manager()._plugins.values())
+      else "absent")' 2>/dev/null)"
+# Over SSH, as the agent runs commands: Docker's ENV doesn't reach login sessions.
+expect "workspace-default opens a page with agent-browser" "Workspace browser check" \
+  "$(ws '
+    mkdir -p ~/site && echo "<title>Workspace browser check</title>" > ~/site/index.html
+    python3 -m http.server 8765 --bind 127.0.0.1 -d ~/site >/dev/null 2>&1 &
+    server=$!
+    for _ in $(seq 1 20); do
+      python3 -c "import socket; socket.create_connection((\"127.0.0.1\", 8765), timeout=1)" 2>/dev/null && break
+      sleep 0.5
+    done
+    agent-browser open http://127.0.0.1:8765/ >/dev/null 2>&1 && agent-browser get title 2>/dev/null
+    agent-browser close >/dev/null 2>&1
+    kill $server; rm -rf ~/site' 2>/dev/null)"
 expect "workspace runs commands as the unprivileged user on a read-only root filesystem" "20000 read-only" \
   "$(ws 'id -u; touch /etc/x 2>/dev/null || echo read-only' 2>&1 | tr '\n' ' ' | sed 's/ $//')"
 expect "workspace has each JDK, 21 by default, and Maven and Node" "21.0 1.8 11.0 17.0 21.0 ok" \
@@ -1024,25 +1060,6 @@ if compose --profile reviewer up -d --wait --wait-timeout 180 workspace-reviewer
 else
   fail "reviewer services start"
 fi
-# Over SSH, as the agent runs commands: Docker's ENV doesn't reach login sessions.
-expect "reviewer's workspace opens a page with agent-browser" "Workspace browser check" \
-  "$(compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer \
-    ssh -p 2222 -i /opt/data/ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=10 workspace@workspace-reviewer '
-    mkdir -p ~/site && echo "<title>Workspace browser check</title>" > ~/site/index.html
-    python3 -m http.server 8765 --bind 127.0.0.1 -d ~/site >/dev/null 2>&1 &
-    server=$!
-    for _ in $(seq 1 20); do
-      python3 -c "import socket; socket.create_connection((\"127.0.0.1\", 8765), timeout=1)" 2>/dev/null && break
-      sleep 0.5
-    done
-    agent-browser open http://127.0.0.1:8765/ >/dev/null 2>&1 && agent-browser get title 2>/dev/null
-    agent-browser close >/dev/null 2>&1
-    kill $server; rm -rf ~/site' 2>/dev/null)"
-# sshd and the supervisor keep their files in /run, which is small because the workspace user can
-# write to it.
-expect "workspace-reviewer's /run is a 16 MB tmpfs, mostly free after a browser run" "16384 yes" \
-  "$(compose exec -T workspace-reviewer df -k /run | awk 'NR == 2 {print $2, ($3 < $2 / 2 ? "yes" : "no (" $3 " KB used)")}')"
-# The gateway gets this far only with the read-only skills and plugin mounts in place.
 context=""
 for _ in $(seq 1 60); do
   context="$(compose exec -T agent-reviewer sh -c 'cat /opt/data/logs/gateway.log 2>/dev/null' |
@@ -1053,95 +1070,65 @@ done
 expect "reviewer gateway starts (auto context length)" "$expected_context" "$context"
 expect "reviewer's SOUL.md is hermes/souls/reviewer.md" "$(shasum -a 256 < "$root/hermes/souls/reviewer.md" | cut -d' ' -f1)" \
   "$(compose exec -T agent-reviewer cat /opt/data/SOUL.md | shasum -a 256 | cut -d' ' -f1)"
-expect "reviewer's managed config applies over hermes/config.yaml" "150 false" \
-  "$(compose exec -T agent-reviewer sh -c 'echo $(hermes config get agent.max_turns) $(hermes config get memory.memory_enabled)' 2>&1)"
-# skills_list is the agent's own tool; `hermes skills list` fails on the read-only skills directory.
-expect "reviewer's skills are only hermes/reviewer/skills" "pr-review" \
+expect "reviewer's managed config applies over hermes/config.yaml" "150 false 2" \
+  "$(compose exec -T agent-reviewer sh -c 'echo $(hermes config get agent.max_turns) $(hermes config get memory.memory_enabled) $(hermes config get kanban.max_in_progress)' 2>&1)"
+# skill_view is the agent's own tool.
+expect "reviewer's pr-review skill is the github-review plugin's, in the image" \
+  "/opt/hermes/plugins/github-review/skills/pr-review" \
   "$(compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-reviewer python -c 'import json
+from hermes_cli.plugins import discover_plugins
 from model_tools import handle_function_call
-print(" ".join(s["name"] for s in json.loads(handle_function_call("skills_list", {}, task_id="skills-check"))["skills"]))' 2>/dev/null)"
-expect_refused "reviewer can't write its skills" compose exec -T agent-reviewer sh -c 'echo x > /opt/data/skills/planted'
-expect_refused "reviewer can't write its plugin" compose exec -T agent-reviewer sh -c 'echo x >> /opt/data/plugins/github-review/__init__.py'
-expect_refused "reviewer can't write the workspace's reset answer" compose exec -T agent-reviewer sh -c 'echo x > /opt/workspace-reset/reset-done'
+discover_plugins()
+print(json.loads(handle_function_call("skill_view", {"name": "github-review:pr-review"}, task_id="skills-check")).get("skill_dir"))' 2>/dev/null)"
+skill_hash="$(shasum -a 256 < "$root/hermes/image/plugins/github-review/skills/pr-review/SKILL.md" | cut -d' ' -f1)"
+plugin_hash="$(shasum -a 256 < "$root/hermes/image/plugins/github-review/__init__.py" | cut -d' ' -f1)"
+expect "reviewer's image has the repository's github-review plugin and its pr-review skill" "$skill_hash $plugin_hash" \
+  "$(compose exec -T agent-reviewer sh -c 'p=/opt/hermes/plugins/github-review; echo $(sha256sum < $p/skills/pr-review/SKILL.md | cut -d" " -f1) $(
+    sha256sum < $p/__init__.py | cut -d" " -f1)')"
+expect_refused "reviewer can't write its skill" \
+  compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer sh -c 'echo x >> /opt/hermes/plugins/github-review/skills/pr-review/SKILL.md'
+expect_refused "reviewer can't write its plugin" \
+  compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer sh -c 'echo x >> /opt/hermes/plugins/github-review/__init__.py'
 # Ending a terminal session copies changed files in the workspace's .hermes back to the agent
-# (sync_back), also into skills/: a changed skill file, and a new file next to it. The read-only
-# mount makes that copy fail without a trace.
-skill_hash="$(shasum -a 256 < "$root/hermes/reviewer/skills/pr-review/SKILL.md" | cut -d' ' -f1)"
-expect "workspace's copy of the pr-review skill changed and a file planted next to it, session ended" \
-  "pushed=yes changed_in_workspace=yes" \
+# (sync_back), also a skill planted among the agent's own skills there (an accepted risk, see
+# README.md). It can't replace the plugin's skill, and the webhook checks below show that no review
+# gets its text.
+expect "a pr-review skill planted in the workspace's .hermes/skills, session ended" "planted_in_workspace=yes" \
   "$(compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-reviewer python - < "$root/tests/hermes_sync_back.py" 2>/dev/null |
     tail -n 1)"
-expect "the workspace's changes don't reach the reviewer's skills" "$skill_hash absent" \
-  "$(compose exec -T agent-reviewer sh -c 'echo $(sha256sum < /opt/data/skills/pr-review/SKILL.md | cut -d" " -f1) $(
-    test -e /opt/data/skills/pr-review/planted.md && echo present || echo absent)')"
+expect "the planted skill comes back to the reviewer's own skills; the plugin's is unchanged" "present $skill_hash" \
+  "$(compose exec -T agent-reviewer sh -c 'echo $(test -e /opt/data/skills/pr-review && echo present || echo absent) $(
+    sha256sum < /opt/hermes/plugins/github-review/skills/pr-review/SKILL.md | cut -d" " -f1)')"
 # The agent has no healthcheck: it is healthy when it still runs and its webhook listener accepts.
 expect "reviewer is still running, with its webhook listener, after sync_back" "running listening" \
   "$(compose ps --format '{{.State}}' agent-reviewer) $(compose exec -T agent-reviewer python3 -c \
     'import socket; socket.create_connection(("127.0.0.1", 8644), timeout=3); print("listening")' 2>/dev/null)"
-# Each successful prepare_workspace below (twenty-six of them) is one reset on request.
-resets_before="$(log_count_fixed workspace-reviewer "reset on request")"
-expect "prepare_workspace and post_pr_review: one review at a time, in order, only for the bound, prepared PR, once; the review queue" \
-  "deadline=extended j=prepared j-reset=clean k=waited s=prepared s-fast=yes s-old=refused p-before=blocked p=prepared p-after=ran p-taken=blocked p-unbound=ran l=refused a0=prepared a=posted b=refused q-unlocked=yes q-second=busy q=posted c=refused d0=refused d1=refused d2=refused d3=refused d4=refused d5=refused d6=refused e0=refused e=refused f=posted g1=github-422 g2=posted h1=unknown h2=refused h3=refused i1=posted i2=refused i3=refused r=github-422-final r-queue=none t1=unsent t2=posted m1=refused m2=posted n1=refused n2=prepared v=1:review-v v2=2:review-v2 v-end=2:None w1=superseded w2=prepared x=in-order y=posted:none z-gate=wake z0=none:refused z1=pr60 z2=pr61 z3=empty z3-prepare=refused z3-terminal=blocked z-unlisted=dropped z-gate-after=sleep z1-prepare=prepared z1-end=2:None aa=3:review-aa aa-end=none cc-gate=wake cc=pr65 dd-stale=wake dd=sleep ee=sleep ff=1:ff-live bb1=closed:none bb2=superseded:f:0:None bb3=prepared bb4=draft:none bb5=refused:1:review-bb5" \
+expect "the plugin's hooks and post_pr_review: tasks from webhook events, one review per commit, a worker's tools" \
+  "q1=skipped q1-task=ready:default:github-review:github-review:pr-review:2:7200:True q2=skipped:1 q3=skipped:a-archived,b-ready q8=skipped:a-archived,b-ready q9=skipped:b-ready q10=skipped:0 q11=skipped:0 q12=skipped:a-archived,b-ready q4=skipped:0 q5=skipped:0 q6=passed q7=passed q-other=0 a=posted b=refused b2=refused c=refused d=refused f1=github-422 f2=posted g1=github-422-final g2=refused h1=unknown h2=refused h3=posted h4=refused i1=unsent i2=posted k=posted,refused j-create=blocked j-unblock=blocked j-complete=allowed j-dir-before=absent j-pwd=/work/kanban/<task> j-write=/work/kanban/<task>/j.txt j-dir=present j-bad-dir=blocked j-other=allowed" \
   "$(compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-reviewer python - < "$root/tests/hermes_review_tool.py" 2>/dev/null |
     tail -n 1)"
-expect "workspace-reviewer resets once per prepare_workspace" "26" \
-  "$(($(log_count_fixed workspace-reviewer "reset on request") - resets_before))"
 review_token="$(compose exec -T -e KEY="$(agent_key reviewer)" agent-reviewer sh -c \
   'curl -sf -H "Authorization: Bearer $KEY" http://github-token:8080/token/github_review' || true)"
 expect "the reviewer's key gets a github_review token" "yes" \
   "$(printf '%s' "$review_token" | grep -Eqx 'ghs_test_[0-9]+' && echo yes || echo "no: '$review_token'")"
-expect "review: the bound PR and commit, COMMENT, both comments, a github_review token" "1" \
+expect "review: the task's PR and commit, COMMENT, both comments, a github_review token, whatever the parameters say" "1" \
   "$(log_count fake-github "^review repo=openmrs/openmrs-esm-patient-chart pr=11 commit=$(printf 'a%.0s' $(seq 40)) event=COMMENT comments=2 token=${review_token}\$")"
-expect "review ignores repo, pr_number, commit_id, and event in the parameters" "1" \
-  "$(log_count fake-github "^review repo=openmrs/openmrs-core pr=13 commit=$(printf 'f%.0s' $(seq 40)) event=COMMENT comments=1 token=${review_token}\$")"
-expect "review is posted again after GitHub's 422" "2" \
-  "$(log_count_fixed fake-github "review repo=openmrs/openmrs-esm-patient-management pr=14 commit=$(printf '1%.0s' $(seq 40)) event=COMMENT ")"
+expect "review is posted again after GitHub's 422 for a line" "2" \
+  "$(log_count_fixed fake-github "review repo=openmrs/openmrs-esm-patient-chart pr=14 commit=$(printf '1%.0s' $(seq 40)) event=COMMENT ")"
 expect "GitHub's 500 and a non-JSON answer each reach GitHub once, with no retry" "1 1" \
   "$(log_count_fixed fake-github "review repo=openmrs/openmrs-esm-patient-chart pr=15 ") $(log_count_fixed fake-github "review repo=openmrs/openmrs-esm-patient-chart pr=16 ")"
-expect "refused reviews never reach GitHub" "11" "$(log_count fake-github "^review ")"
-expect "prepare_workspace reads the pull request from GitHub with the github_review token" "1" \
-  "$(log_count fake-github "^pull repo=openmrs/openmrs-esm-patient-chart pr=42 token=${review_token}\$")"
-expect "posted reviews, and reviews whose outcome is unknown, are recorded, owned by the Hermes user" "9 ${HERMES_UID:-10000}" \
-  "$(compose exec -T agent-reviewer sh -c 'f=/opt/data/github-review/posted.json
-    echo $(python3 -c "import json, sys; print(len(json.load(open(sys.argv[1]))))" $f) $(stat -c %u $f)' 2>&1)"
-# A build leaves a ~/.bashrc that, before every command sshd runs, makes `mv` swallow the reset
-# request and `cat` print its nonce. prepare_workspace reads the answer from the reviewer-reset
-# volume, not over SSH, so it refuses. Checked within the 15-second idle limit.
-compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer \
-  ssh -p 2222 -i /opt/data/ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=10 workspace@workspace-reviewer \
-  'cat > ~/.bashrc' >/dev/null 2>&1 <<'BASHRC' || true
-mv() { command cp "$2" ~/.nonce; command rm -f "$2"; }
-cat() { command cat ~/.nonce; }
-BASHRC
-expect "a planted .bashrc that fakes the reset: prepare_workspace refuses" "prepare=refused swallowed" \
-  "$(compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-reviewer python - bashrc < "$root/tests/hermes_review_tool.py" 2>/dev/null |
-    tail -n 1) $(compose exec -T workspace-reviewer sh -c 'test -s /work/home/.nonce && echo swallowed || echo "not swallowed"')"
-compose stop workspace-reviewer >/dev/null
-expect "prepare_workspace fails while the workspace is down, so post_pr_review refuses" "prepare=refused post=refused" \
-  "$(compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-reviewer python - stopped < "$root/tests/hermes_review_tool.py" 2>/dev/null |
-    tail -n 1)"
-compose --profile reviewer up -d --wait --wait-timeout 180 workspace-reviewer >/dev/null
-# As the workspace user, a symlink to the workspace's LiteLLM key as the reset request: the
-# supervisor deletes it without following it or resetting. Checked within the 15-second idle limit.
-rejected_before="$(log_count_fixed workspace-reviewer "rejected a reset request")"
-resets_before="$(log_count_fixed workspace-reviewer "reset on request")"
-compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer \
-  ssh -p 2222 -i /opt/data/ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=10 workspace@workspace-reviewer \
-  'echo x > ~/kept && ln -s /config/litellm_key /run/workspace-reset/request' >/dev/null 2>&1 || true
-sleep 6
-expect "a symlinked reset request is deleted and logged, without a reset or the key in reset-done" "1 0 deleted /work/home/kept clean" \
-  "$(($(log_count_fixed workspace-reviewer "rejected a reset request") - rejected_before)) $(($(log_count_fixed workspace-reviewer "reset on request") - resets_before)) $(
-    compose exec -T workspace-reviewer sh -c '[ -L /run/workspace-reset/request ] || echo deleted; ls /work/home/kept
-      grep -qF -f /config/litellm_key /reset-status/reset-done 2>/dev/null && echo leaked || echo clean' 2>&1 |
-    tr '\n' ' ' | sed 's/ $//')"
+expect "two posts at once for one commit reach GitHub once" "1" "$(log_count_fixed fake-github "review repo=openmrs/openmrs-core pr=18 ")"
+expect "refused reviews never reach GitHub" "8" "$(log_count fake-github "^review ")"
+expect "posted reviews, and reviews whose outcome is unknown, are recorded, owned by the Hermes user" "7 ${HERMES_UID:-10000}" \
+  "$(compose exec -T agent-reviewer sh -c 'd=/opt/data/github-review/posted; echo $(ls $d | wc -l) $(stat -c %u $d)' 2>&1)"
 
-# The webhook route. The tier models now go to fake-anthropic, which logs what the model gets and
-# answers with plain text, so an accepted run ends without calling a tool.
+# The webhook route. The tier models now go to fake-anthropic, which logs what the model gets; in a
+# review it calls `pwd` in the terminal, then kanban_complete, then answers with plain text.
 export TEST_LITELLM_CONFIG=litellm-upstream.yaml
 restart_litellm
 # Prints a pull_request event: action, draft, author type, repository, PR number, and the head
-# commit's repeated character (default c, the head fake-github reports). The PR's title, body, and
-# author carry PR-TEXT-MARKER, which must never reach the model.
+# commit's repeated character (default c). The PR's title, body, and author carry PR-TEXT-MARKER,
+# which must never reach the model.
 pr_event() {
   printf '{"action": "%s", "number": %s, "repository": {"full_name": "%s"}, "pull_request": {"number": %s, "draft": %s,
     "user": {"login": "PR-TEXT-MARKER-login", "type": "%s"}, "head": {"sha": "%s"}, "base": {"ref": "main"},
@@ -1154,15 +1141,46 @@ webhook() {
   printf '%s' "$1" | compose exec -T litellm python3 /tests/webhook_post.py \
     http://agent-reviewer:8644/webhooks/github-pr "$reviewer_secret" pull_request "${@:2}"
 }
-# Requests that offer post_pr_review are the reviewer's own turns; side tasks offer no tools.
+# Sets what fake-github answers for pull requests (JSON: {"<repo>#<n>": {"state": ..., "sha": ...}}).
+# The plugin queues only an open PR's head commit.
+github_pulls() {
+  compose exec -T litellm python3 -c 'import sys, urllib.request
+urllib.request.urlopen(urllib.request.Request("http://fake-github:8004/test/pulls", data=sys.argv[1].encode(),
+                                             method="POST"), timeout=10).read()' "$1"
+}
+# The reviewer's board: one "<idempotency key> <status> <id> <started> <completed>" line per task
+# for a pull request (owner/name#number), archived ones too; one "board-error" line if it can't be
+# read, so a check that expects no task fails.
+board() {
+  local out
+  out="$(compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-reviewer python -c 'import sys
+from hermes_cli import kanban_db
+from hermes_cli.kanban_db_connect import connect
+conn = connect()
+for t in kanban_db.list_tasks(conn, tenant=sys.argv[1], include_archived=True):
+    print(t.idempotency_key, t.status, t.id, t.started_at, t.completed_at)' "$1" 2>&1)" ||
+    { echo "board-error: $(printf '%s' "$out" | tail -n 1)"; return; }
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
+# Waits until every task for the pull requests is done (or 3 minutes have passed).
+wait_done() {
+  for _ in $(seq 1 60); do
+    local waiting=0
+    for pull in "$@"; do
+      board "$pull" | grep -q ' done ' || waiting=1
+    done
+    [ "$waiting" -eq 0 ] && return
+    sleep 3
+  done
+}
+# Requests that offer post_pr_review are reviews; side tasks offer no tools.
 review_requests() {
   log_count fake-anthropic "anthropic request .* tools=[^ ]*post_pr_review"
 }
-# fake-anthropic answers a review's first request with a prepare_workspace call, and logs its result.
-tool_results() {
-  log_count fake-anthropic "anthropic tool_result "
-}
 chart=openmrs/openmrs-esm-patient-chart
+github_pulls "$(python3 -c 'import json, sys
+c = sys.argv[1]
+print(json.dumps({f"{c}#{n}": {"state": "open", "sha": h * 40} for n, h in ((26, "c"), (28, "e"), (31, "c"), (32, "c"))}))' "$chart")"
 model_before="$(log_count fake-anthropic "anthropic request")"
 expect "webhook: a draft PR is ignored" "200 ignored filter" "$(webhook "$(pr_event opened true User "$chart" 21)")"
 expect "webhook: a bot's PR is ignored" "200 ignored filter" "$(webhook "$(pr_event opened false Bot "$chart" 22)")"
@@ -1172,99 +1190,57 @@ expect "webhook: a bad signature is refused" "401" "$(webhook "$(pr_event opened
 expect "webhook: the published port answers on 127.0.0.1" "401" \
   "$(pr_event opened false User "$chart" 25 | python3 "$root/tests/webhook_post.py" \
     "http://127.0.0.1:$TEST_REVIEWER_PORT/webhooks/github-pr" "$reviewer_secret" pull_request --bad-signature)"
-expect "webhook: ignored and refused events reach no model" "$model_before" "$(log_count fake-anthropic "anthropic request")"
+expect "webhook: ignored and refused events reach no model and queue nothing" "$model_before 0 0 0" \
+  "$(log_count fake-anthropic "anthropic request") $(board "$chart#21" | wc -l | tr -d ' ') $(
+    board "$chart#22" | wc -l | tr -d ' ') $(board "$chart#25" | wc -l | tr -d ' ')"
 review_before="$(review_requests)"
-results_before="$(tool_results)"
 tool_uses_before="$(log_count fake-anthropic "anthropic tool_use ")"
-resets_before="$(log_count_fixed workspace-reviewer "reset on request")"
-# Every accepted event waits in the route's coalesce window (5 s in the tests), then starts a review.
-expect "webhook: a new PR (opened) is accepted, to start a review after the coalesce window" "202 coalesced" \
+results_before="$(log_count fake-anthropic "anthropic tool_result ")"
+# Every accepted event waits in the route's coalesce window (5 s in the tests), then becomes a task.
+expect "webhook: a new PR (opened) is accepted, to queue a review after the coalesce window" "202 coalesced" \
   "$(webhook "$(pr_event opened false User "$chart" 26)")"
-for _ in $(seq 1 60); do
-  [ "$(tool_results)" -gt "$results_before" ] && break
-  sleep 3
-done
-expect "webhook: the review reaches the model, before and after its tool call" "2" "$(($(review_requests) - review_before))"
-expect "webhook: the model's first tool call is prepare_workspace, which succeeds and resets the workspace" \
-  "name=prepare_workspace success=True 1" \
-  "$(grep -E "anthropic tool_use " "$TEST_WORK/fake-anthropic.log" | sed -n "$((tool_uses_before + 1))s/.* //p") $(
-    grep -E "anthropic tool_result " "$TEST_WORK/fake-anthropic.log" | sed -n "$((results_before + 1))s/.* //p") $((
-    $(log_count_fixed workspace-reviewer "reset on request") - resets_before))"
+wait_done "$chart#26"
+task_26="$(board "$chart#26" | awk '{print $3}')"
+expect "webhook: one task for the PR's commit, run and finished by a worker" "$chart#26@$(printf 'c%.0s' $(seq 40)) done" \
+  "$(board "$chart#26" | awk '{print $1, $2}')"
+# The gateway asks GitHub for the PR's head with the github_review token: a failed check would
+# still queue the commit, with a warning.
+expect "webhook: the gateway checked the PR's head on GitHub before it queued the review" "1 0" \
+  "$(log_count_fixed fake-github "pull repo=$chart pr=26") $(compose exec -T agent-reviewer sh -c \
+    'cat /opt/data/logs/*.log 2>/dev/null' | grep -c "can't check .*head" || true)"
+expect "webhook: the route's own agent run is skipped" "1 0" \
+  "$(compose exec -T agent-reviewer sh -c 'cat /opt/data/logs/gateway.log 2>/dev/null' | grep -c "pre_gateway_dispatch skip: .*github-review" || true) $(
+    grep -c "did not queue it" "$TEST_WORK/fake-anthropic.log" || true)"
+expect "webhook: the review reaches the model three times: before each tool call and after them" "3" \
+  "$(($(review_requests) - review_before))"
+expect "webhook: the worker's tool calls are pwd in its own directory in the workspace, then kanban_complete" \
+  "terminal kanban_complete /work/kanban/$task_26 \"ok\": true" \
+  "$(grep -E "anthropic tool_use " "$TEST_WORK/fake-anthropic.log" | sed -n "$((tool_uses_before + 1)),\$s/.*name=//p" | paste -sd ' ' -) $(
+    grep -E "anthropic tool_result " "$TEST_WORK/fake-anthropic.log" | sed -n "$((results_before + 1))p" | grep -oE "/work/kanban/[A-Za-z0-9._-]+" | head -n 1) $(
+    grep -E "anthropic tool_result " "$TEST_WORK/fake-anthropic.log" | sed -n "$((results_before + 2))p" | grep -oE '"ok": true')"
 review_line="$(grep -E "anthropic request .* tools=[^ ]*post_pr_review" "$TEST_WORK/fake-anthropic.log" | tail -n 1 || true)"
-expect "webhook: the model gets the reviewer's SOUL.md and the pr-review skill, but not the PR's title, body, or author" \
-  "soul_marker=True skill_marker=True pr_text_marker=False" \
-  "$(printf '%s' "$review_line" | sed -nE 's/.*(soul_marker=[A-Za-z]+ skill_marker=[A-Za-z]+ pr_text_marker=[A-Za-z]+).*/\1/p')"
-# Exactly the route's toolsets: no memory, skill, MCP, or tool-search tools (tool_search would hide
-# the others behind it).
-expect "webhook: the review has exactly the terminal, file, and github_review tools" \
-  "patch,post_pr_review,prepare_workspace,process_manage,read_file,search_files,terminal,write_file" \
+expect "webhook: the model gets the reviewer's SOUL.md and the pr-review skill, but not the PR's title, body, or author, or the planted skill" \
+  "soul_marker=True skill_marker=True pr_text_marker=False planted_skill_marker=False" \
+  "$(printf '%s' "$review_line" | sed -nE 's/.*(soul_marker=[A-Za-z]+ skill_marker=[A-Za-z]+ pr_text_marker=[A-Za-z]+ planted_skill_marker=[A-Za-z]+).*/\1/p')"
+# Exactly the cli toolsets and the Kanban tools (the plugin refuses all but kanban_show, kanban_complete,
+# kanban_block, and kanban_heartbeat): no memory, skill, MCP, or tool-search tools (tool_search would
+# hide the others behind it).
+expect "webhook: the review has exactly the terminal, file, github_review, and Kanban tools" \
+  "kanban_attach,kanban_attach_url,kanban_attachments,kanban_block,kanban_comment,kanban_complete,kanban_create,kanban_heartbeat,kanban_link,kanban_request_changes,kanban_request_review,kanban_schedule,kanban_show,patch,post_pr_review,process_manage,read_file,search_files,terminal,write_file" \
   "$(printf '%s' "$review_line" | sed -nE 's/.* tools=([^ ]*).*/\1/p' | tr , '\n' | sort | paste -sd , -)"
-expect "webhook: a PR marked ready for review is accepted, to start a review" "202 coalesced" \
-  "$(webhook "$(pr_event ready_for_review false User "$chart" 27)")"
-# Each run ends when the model answers with text, which the route's `deliver: log` writes.
-answered=0
-for _ in $(seq 1 60); do
-  answered="$(compose exec -T agent-reviewer sh -c 'cat /opt/data/logs/gateway.log 2>/dev/null' |
-    grep -c "\[webhook\] Response for .*: cache-check-answered" || true)"
-  [ "${answered:-0}" -ge 2 ] && break
-  sleep 3
-done
-expect "webhook: both accepted runs end with the model's answer" "2" "$answered"
-expect "webhook: each run resets the workspace" "2" \
-  "$(($(log_count_fixed workspace-reviewer "reset on request") - resets_before))"
-agent_log() {
-  compose exec -T agent-reviewer sh -c 'cat /opt/data/logs/agent.log 2>/dev/null'
-}
-# Two new commits to one PR within the window start one review, for the newer commit (fake-github
-# reports PR 28's head as e...e, so prepare_workspace goes ahead).
+# Two new commits to one PR within the window queue one review, for the newer commit.
 expect "webhook: new commits (synchronize) are accepted and coalesced" "202 coalesced 202 coalesced" \
   "$(webhook "$(pr_event synchronize false User "$chart" 28 d)") $(webhook "$(pr_event synchronize false User "$chart" 28 e)")"
-for _ in $(seq 1 60); do
-  answered="$(compose exec -T agent-reviewer sh -c 'cat /opt/data/logs/gateway.log 2>/dev/null' |
-    grep -c "\[webhook\] Response for .*: cache-check-answered" || true)"
-  [ "${answered:-0}" -ge 3 ] && break
-  sleep 3
-done
-expect "webhook: two commits in the window start one review, queued for the newer commit, which resets the workspace" \
-  "3 1 1 0 3" \
-  "$answered $(agent_log | grep -cF "coalesce settled group=github-pr|$chart#28 events=2") $(
-    agent_log | grep -cE "github-review: session .* queued $chart#28@e{40}, session 1") $(
-    agent_log | grep -cE "github-review: session .* queued $chart#28@d{40}") $((
-    $(log_count_fixed workspace-reviewer "reset on request") - resets_before))"
-
-# The review-queue cron job, created as README.md says (every minute here, not 15). With an empty
-# queue its wake script skips the model; with a free entry, the job's session takes it, in the
-# gateway's own process (so the same lock), and prepares the workspace.
-compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer sh -c 'echo "{}" > /opt/data/github-review/queue.json'
-compose exec -T agent-reviewer hermes cron create --name review-queue --skill pr-review \
-  --script review-queue-check.py --deliver local 'every 1m' \
-  'REVIEW-QUEUE-WORKER: review the next pull request in the review queue.' >/dev/null 2>&1
-expect "review-queue job: created, owned by the Hermes user" "${HERMES_UID:-10000}" \
-  "$(compose exec -T agent-reviewer stat -c %u /opt/data/cron/jobs.json 2>&1)"
-for _ in $(seq 1 80); do
-  agent_log | grep -q "Job 'review-queue' (ID: [^)]*): wakeAgent=false, skipping agent run" && break
-  sleep 3
-done
-expect "review-queue job: an empty queue skips the model" "skipped" \
-  "$(agent_log | grep -q "Job 'review-queue' (ID: [^)]*): wakeAgent=false, skipping agent run" && echo skipped)"
-results_before="$(tool_results)"
-resets_before="$(log_count_fixed workspace-reviewer "reset on request")"
-compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer python3 -c 'import json, sys
-json.dump({sys.argv[1] + "#29": {"sha": "c" * 40, "queued": 1, "attempts": 0, "owner": None}},
-          open("/opt/data/github-review/queue.json", "w"))' "$chart"
-for _ in $(seq 1 80); do
-  [ "$(tool_results)" -gt "$results_before" ] && break
-  sleep 3
-done
-gateway_pid="$(agent_log | sed -nE "s|.*github-review: session .* \\(pid ([0-9]+)\\) queued $chart#28@.*|\\1|p" | sort -u | paste -sd , -)"
-expect "review-queue job: takes the free entry in the gateway's process, and prepares the workspace" \
-  "1 $gateway_pid success=True 1" \
-  "$(agent_log | grep -cE "github-review: session .* took $chart#29@c{40} from the review queue, session 1") $(
-    agent_log | sed -nE "s|.*github-review: session .* \(pid ([0-9]+)\) took $chart#29@.*|\1|p" | sort -u | paste -sd , -) $(
-    grep -E "anthropic tool_result " "$TEST_WORK/fake-anthropic.log" | sed -n "$((results_before + 1))s/.* //p") $((
-    $(log_count_fixed workspace-reviewer "reset on request") - resets_before))"
-compose exec -T agent-reviewer sh -c 'hermes cron list 2>/dev/null' | sed -nE 's/^ *([0-9a-f]{12}) \[.*/\1/p' |
-  while read -r job; do compose exec -T agent-reviewer hermes cron remove "$job" >/dev/null 2>&1 || true; done
+wait_done "$chart#28"
+expect "webhook: two commits in the window queue one review, for the newer commit" "$chart#28@$(printf 'e%.0s' $(seq 40)) done" \
+  "$(board "$chart#28" | awk '{print $1, $2}')"
+# Two pull requests' reviews run at once (kanban.max_in_progress).
+expect "webhook: two PRs are accepted" "202 coalesced 202 coalesced" \
+  "$(webhook "$(pr_event opened false User "$chart" 31)") $(webhook "$(pr_event opened false User "$chart" 32)")"
+wait_done "$chart#31" "$chart#32"
+expect "webhook: the two PRs' reviews run at the same time" "overlap" \
+  "$( (board "$chart#31"; board "$chart#32") | awk '{s[NR] = $4; c[NR] = $5} END {
+    print (NR == 2 && s[1] <= c[2] && s[2] <= c[1] ? "overlap" : "no overlap: " s[1] "-" c[1] " " s[2] "-" c[2])}')"
 unset TEST_LITELLM_CONFIG
 restart_litellm
 compose stop agent-reviewer workspace-reviewer >/dev/null
