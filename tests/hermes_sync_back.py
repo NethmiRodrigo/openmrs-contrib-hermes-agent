@@ -4,8 +4,8 @@ workspace's .hermes directory, then ends the terminal session, used by tests/run
 Runs in the agent container (on stdin, as the Hermes user). Ending the session makes Hermes copy
 changed and new files under the workspace's .hermes/skills back into the agent's HERMES_HOME
 (sync_back), so the planted skill comes back. The reviewer's own pr-review skill is the
-github-review plugin's, in the image, which Hermes never pushes. Prints one line: whether the planted skill was in the workspace before
-the session ended.
+github-review plugin's, in the image, which Hermes never pushes. Prints one line: whether the
+planted skill was in the workspace before the session ended.
 
 Tools run under the profile's terminal scope, as in tests/hermes_workspace_tools.py.
 """

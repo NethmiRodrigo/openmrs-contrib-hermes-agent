@@ -447,11 +447,9 @@ services:
       # Emptied whenever the workspace resets.
       - /work
 
-  # Reviews pull requests in three OpenMRS repositories. Its own settings (/etc/hermes/config.yaml,
-  # Hermes' managed scope, merged over the shared config.yaml) are read-only; its github-review plugin
-  # and pr-review skill are in the image. The plugin turns each GitHub webhook event into a Kanban task,
-  # which the gateway's dispatcher runs as a review, and posts one COMMENT review per task with a
-  # github_review token.
+  # Reviews pull requests. Its settings (hermes/reviewer/config.yaml) are merged over the shared
+  # config.yaml; its github-review plugin, in the image, turns each GitHub webhook event into a Kanban
+  # task and posts one COMMENT review per task.
   agent-reviewer:
     <<: *hermes-agent
     # Only with `--profile reviewer` (or COMPOSE_PROFILES=reviewer): a host without the reviewer

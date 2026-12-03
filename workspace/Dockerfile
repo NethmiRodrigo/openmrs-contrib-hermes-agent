@@ -48,16 +48,14 @@ COPY gh /usr/local/bin/gh
 COPY gitconfig /etc/gitconfig
 RUN chmod 755 /usr/local/bin/gh && chmod 644 /etc/gitconfig
 
-# Chromium and agent-browser, so the agent can check a web UI. Chromium comes from a fixed snapshot
-# of Debian's security archive, so the exact version stays installable on amd64 and arm64 and isn't
-# behind a security fix; chromium-common is pinned too, as the base image's live trixie-security
-# source may have a newer one. To update: a debian-security snapshot timestamp whose trixie-security
-# has the new version, and the version.
+# Chromium and agent-browser, for checking web UIs. Chromium comes from a debian-security snapshot
+# so the exact version stays installable on amd64 and arm64; chromium-common is pinned too, since
+# the live trixie-security source may be newer. To update, pick a snapshot whose trixie-security has
+# the new version and set both ARGs.
 #
-# agent-browser's settings are in a wrapper because Docker's ENV doesn't reach SSH sessions (see
-# supervisor.py). Chromium runs without its own sandbox, which needs privileges the container drops;
-# the container is the sandbox. No version check: it calls Google and suggests `agent-browser
-# install`, which would download another browser.
+# agent-browser's settings are in a wrapper because Docker's ENV doesn't reach SSH sessions.
+# Chromium's own sandbox needs privileges the container drops, so the container is the sandbox. The
+# version check is off: it calls Google and suggests `agent-browser install`, another browser.
 ARG CHROMIUM_SNAPSHOT=20261123T171314Z
 ARG CHROMIUM_VERSION=156.0.8078.108-1~deb13u1
 ARG AGENT_BROWSER_VERSION=0.43.0

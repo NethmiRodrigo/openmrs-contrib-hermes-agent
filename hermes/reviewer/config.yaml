@@ -2,20 +2,17 @@
 # key by key over the shared hermes/config.yaml. Only the reviewer mounts it.
 
 agent:
-  # 39 of the user's Claude Code /pr-review runs: median 26 model calls, 45 with a browser test,
-  # largest 82 (about 130 with its subagent calls). The reviewer has no subagents and starts
-  # each review in an empty directory, so it needs more. Tune after the first real reviews.
+  # Interactive /pr-review runs take a median of 26 model calls and up to about 130 with subagents.
+  # The reviewer has no subagents and starts each review in an empty directory, so it needs more.
   max_turns: 150
-# PR text must not end up in memories or skills (<H>/hermes_cli/config_defaults.py:1326, :825, :1512).
-memory:
-  memory_enabled: false
+# Each review is a one-shot `hermes chat -q` process, whose exit ends a background review before
+# it can save anything, so reviews save memories and skills themselves (the memory and skills
+# toolsets below).
 auxiliary:
   background_review:
     enabled: false
-curator:
-  enabled: false
-# Without this, a route whose toolsets name no MCP server gets every enabled one
-# (<H>/hermes_cli/tools_config.py:707-710). The route also lists no_mcp.
+# Without this, a route whose toolsets name no MCP server gets every enabled one. The route also
+# lists no_mcp.
 mcp_servers:
   atlassian_read: {enabled: false}
   atlassian_jira_write: {enabled: false}
@@ -23,8 +20,8 @@ mcp_servers:
   onyx_search: {enabled: false}
 plugins:
   enabled: [github-review]
-# With tool search on, plugin tools (post_pr_review) are not offered to the model directly, only
-# through its tool_call bridge (<H>/tools/tool_search.py:150-164). The reviewer has few tools.
+# With tool search on, plugin tools (post_pr_review) are offered to the model only through its
+# tool_call bridge. The reviewer has few tools.
 tools:
   tool_search:
     enabled: "off"
@@ -32,7 +29,7 @@ tools:
 # gateway's dispatcher runs it as a worker, a separate Hermes run with the `cli` toolsets (and the
 # Kanban tools that finish its task). Workers share the workspace, each in its own directory.
 platform_toolsets:
-  cli: [terminal, file, github_review, no_mcp]
+  cli: [terminal, file, memory, skills, github_review, no_mcp]
 kanban:
   dispatch_profiles: [default]
   # Reviews that run at once, each with its own builds in the workspace and its own model calls.
@@ -47,7 +44,7 @@ platforms:
       routes:
         github-pr:
           events: [pull_request]
-          # No route secret: falls back to WEBHOOK_SECRET (<H>/gateway/config_env.py:123-132).
+          # No route secret: falls back to WEBHOOK_SECRET.
           filters:
             - field: action
               in: [opened, ready_for_review, synchronize]
@@ -59,7 +56,7 @@ platforms:
               in: [openmrs/openmrs-esm-patient-chart, openmrs/openmrs-esm-patient-management, openmrs/openmrs-core]
           # A pull request's events make one task, for the newest, once it has had none for 15 minutes
           # (or an hour after the first). Waiting events are in memory: a restart sends them at once, a
-          # hard kill loses them (<H>/gateway/platforms/webhook_coalesce.py).
+          # hard kill loses them.
           coalesce:
             key: "{repository.full_name}#{pull_request.number}"
             window_seconds: 900

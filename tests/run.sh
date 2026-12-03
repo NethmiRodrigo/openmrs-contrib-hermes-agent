@@ -49,21 +49,21 @@
 #      of their data.
 #  11. Reviewer: its services start with the managed config and SOUL.md mounted, and the plugin with
 #      its pr-review skill from the image, which the agent can't change; a skill planted through the
-#      workspace's sync_back comes back to the agent's own skills, but never reaches a review. The
-#      plugin turns a github-pr webhook event into one Kanban task per commit, only for an open
-#      PR's head on GitHub (a newer commit archives the older task; a resent or older one changes
-#      nothing), with the pr-review skill, and skips the route's agent run; other routes and platforms pass. post_pr_review posts one COMMENT
-#      review, with a github_review token, only in a worker of a task the plugin made, for that
-#      task's PR and commit, once per (repository, PR, commit), also across workers and at once;
-#      GitHub's 422 for a line leaves a retry possible, any other 422 says not to retry, a refused
-#      connection records nothing, and an unknown outcome (a 5xx, an unreadable answer) counts as
-#      posted. A worker can't reach other tasks' Kanban tools, and its terminal and file tools run
-#      in its own directory, which the first of them creates in the workspace. The github-pr route
-#      needs a valid signature, and queues a review only for a ready, human-authored PR to a listed
-#      repository, after its coalesce window and for the newest of a PR's commits in it; the
-#      dispatcher runs it as a worker that gets the reviewer's SOUL.md and the pr-review skill but
-#      not the PR's text, exactly its tools, and its own directory in the workspace, and finishes the
-#      task; two PRs' reviews run at once.
+#      workspace's sync_back comes back to the agent's own skills, which reviews list. The
+#      plugin turns a github-pr webhook event into one Kanban task per commit, only for an open PR's
+#      head on GitHub (a newer commit archives the older task; a resent or older one changes
+#      nothing), with the pr-review skill, and skips the route's agent run; other routes and
+#      platforms pass. post_pr_review posts one COMMENT review, with a github_review token, only in
+#      a worker of a task the plugin made, for that task's PR and commit, once per (repository, PR,
+#      commit), also across workers and at once; GitHub's 422 for a line leaves a retry possible,
+#      any other 422 says not to retry, a refused connection records nothing, and an unknown outcome
+#      (a 5xx, an unreadable answer) counts as posted. A worker can't reach other tasks' Kanban
+#      tools, and its terminal and file tools run in its own directory, which the first of them
+#      creates in the workspace. The github-pr route needs a valid signature, and queues a review
+#      only for a ready, human-authored PR to a listed repository, after its coalesce window and for
+#      the newest of a PR's commits in it; the dispatcher runs it as a worker that gets the
+#      reviewer's SOUL.md and the pr-review skill but not the PR's text, exactly its tools, and its
+#      own directory in the workspace, and finishes the task; two PRs' reviews run at once.
 #
 # Environment:
 #   COMPOSE            Compose command (default "docker compose"; e.g. "docker-compose")
@@ -1070,7 +1070,7 @@ done
 expect "reviewer gateway starts (auto context length)" "$expected_context" "$context"
 expect "reviewer's SOUL.md is hermes/souls/reviewer.md" "$(shasum -a 256 < "$root/hermes/souls/reviewer.md" | cut -d' ' -f1)" \
   "$(compose exec -T agent-reviewer cat /opt/data/SOUL.md | shasum -a 256 | cut -d' ' -f1)"
-expect "reviewer's managed config applies over hermes/config.yaml" "150 false 2" \
+expect "reviewer's managed config applies over hermes/config.yaml" "150 true 2" \
   "$(compose exec -T agent-reviewer sh -c 'echo $(hermes config get agent.max_turns) $(hermes config get memory.memory_enabled) $(hermes config get kanban.max_in_progress)' 2>&1)"
 # skill_view is the agent's own tool.
 expect "reviewer's pr-review skill is the github-review plugin's, in the image" \
@@ -1091,8 +1091,8 @@ expect_refused "reviewer can't write its plugin" \
   compose exec -T -u "${HERMES_UID:-10000}" agent-reviewer sh -c 'echo x >> /opt/hermes/plugins/github-review/__init__.py'
 # Ending a terminal session copies changed files in the workspace's .hermes back to the agent
 # (sync_back), also a skill planted among the agent's own skills there (an accepted risk, see
-# README.md). It can't replace the plugin's skill, and the webhook checks below show that no review
-# gets its text.
+# README.md). It can't replace the plugin's skill, which the webhook checks below show reviews still
+# load.
 expect "a pr-review skill planted in the workspace's .hermes/skills, session ended" "planted_in_workspace=yes" \
   "$(compose exec -T -u "${HERMES_UID:-10000}" -w /opt/hermes agent-reviewer python - < "$root/tests/hermes_sync_back.py" 2>/dev/null |
     tail -n 1)"
@@ -1219,14 +1219,15 @@ expect "webhook: the worker's tool calls are pwd in its own directory in the wor
     grep -E "anthropic tool_result " "$TEST_WORK/fake-anthropic.log" | sed -n "$((results_before + 1))p" | grep -oE "/work/kanban/[A-Za-z0-9._-]+" | head -n 1) $(
     grep -E "anthropic tool_result " "$TEST_WORK/fake-anthropic.log" | sed -n "$((results_before + 2))p" | grep -oE '"ok": true')"
 review_line="$(grep -E "anthropic request .* tools=[^ ]*post_pr_review" "$TEST_WORK/fake-anthropic.log" | tail -n 1 || true)"
-expect "webhook: the model gets the reviewer's SOUL.md and the pr-review skill, but not the PR's title, body, or author, or the planted skill" \
-  "soul_marker=True skill_marker=True pr_text_marker=False planted_skill_marker=False" \
+# The planted skill is among the reviewer's own skills, which a review lists.
+expect "webhook: the model gets the reviewer's SOUL.md, the plugin's pr-review skill, and its own skills, but not the PR's title, body, or author" \
+  "soul_marker=True skill_marker=True pr_text_marker=False planted_skill_marker=True" \
   "$(printf '%s' "$review_line" | sed -nE 's/.*(soul_marker=[A-Za-z]+ skill_marker=[A-Za-z]+ pr_text_marker=[A-Za-z]+ planted_skill_marker=[A-Za-z]+).*/\1/p')"
 # Exactly the cli toolsets and the Kanban tools (the plugin refuses all but kanban_show, kanban_complete,
-# kanban_block, and kanban_heartbeat): no memory, skill, MCP, or tool-search tools (tool_search would
-# hide the others behind it).
-expect "webhook: the review has exactly the terminal, file, github_review, and Kanban tools" \
-  "kanban_attach,kanban_attach_url,kanban_attachments,kanban_block,kanban_comment,kanban_complete,kanban_create,kanban_heartbeat,kanban_link,kanban_request_changes,kanban_request_review,kanban_schedule,kanban_show,patch,post_pr_review,process_manage,read_file,search_files,terminal,write_file" \
+# kanban_block, and kanban_heartbeat): no MCP or tool-search tools (tool_search would hide the others
+# behind it).
+expect "webhook: the review has exactly the terminal, file, memory, skills, github_review, and Kanban tools" \
+  "kanban_attach,kanban_attach_url,kanban_attachments,kanban_block,kanban_comment,kanban_complete,kanban_create,kanban_heartbeat,kanban_link,kanban_request_changes,kanban_request_review,kanban_schedule,kanban_show,memory,patch,post_pr_review,process_manage,read_file,search_files,skill_manage,skill_view,skills_list,terminal,write_file" \
   "$(printf '%s' "$review_line" | sed -nE 's/.* tools=([^ ]*).*/\1/p' | tr , '\n' | sort | paste -sd , -)"
 # Two new commits to one PR within the window queue one review, for the newer commit.
 expect "webhook: new commits (synchronize) are accepted and coalesced" "202 coalesced 202 coalesced" \

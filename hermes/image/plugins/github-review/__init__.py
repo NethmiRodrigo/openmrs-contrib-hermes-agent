@@ -25,11 +25,8 @@ Kanban tools, only those that show, finish, or heartbeat it (KANBAN_ALLOWED).
 
 A worker can run again after it posted (a crash before kanban_complete, a stale claim), so each
 post first creates a marker file for its key (POSTED_DIR), exclusively: a second post for the same
-commit is refused, in any process. The marker is removed when GitHub certainly didn't create the
-review. It is kept when GitHub did create it, when the outcome is unknown (no answer, or a 5xx),
-and when GitHub refused it for good (a 404, or a 422 not about a comment's line), so no later run
-tries. A 2xx whose body can't be read counts as posted. Each tool error says what the model does
-next: fix the comments, try once more, or call kanban_complete or kanban_block.
+commit is refused, in any process. The marker is removed only when GitHub certainly didn't create
+the review. Each tool error says what the model does next.
 
 The github_review token comes from github-token with the agent's LiteLLM key, and stays in this
 process: workspaces can't get it.
@@ -66,7 +63,6 @@ MAX_RUNTIME_SECONDS = 2 * 60 * 60
 MAX_RETRIES = 2
 KEY = re.compile(r"([A-Za-z0-9-]+/[A-Za-z0-9._-]+)#([1-9][0-9]{0,9})@([0-9a-f]{40})")
 SHA = re.compile(r"[0-9a-f]{40}")
-# Of the Kanban tools a worker gets, the ones that only show, finish, or heartbeat its own task.
 KANBAN_ALLOWED = frozenset({"kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat"})
 POSTED_DIR = "/opt/data/github-review/posted"
 TOKEN_URL = "http://github-token:8080/token/github_review"
