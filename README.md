@@ -148,8 +148,8 @@ the diff looks safe, posts one COMMENT review, and marks the task done.
     data). Only a signature over the body is sent, never the secret. It doesn't cover the delivery
     ID, so a captured body can be resent, but a resend adds nothing to the board. Hermes limits each
     route to 30 requests a minute.
-  - The webhook server on 8644 is reachable from the internet and from every workspace; every route
-    needs a valid signature.
+  - The webhook server on 8644 is reachable from every workspace, and from the internet through
+    whatever exposes it to GitHub; every route needs a valid signature.
   - Events waiting in a PR's coalesce window are in memory: a restart queues them at once, but a
     hard kill loses them, and the PR is reviewed only after its next event.
   - Concurrent reviews share the workspace, so a malicious build in one can tamper with another's
@@ -282,14 +282,11 @@ also installed on the reviewer's repositories (see [PR reviewer](#pr-reviewer)).
    bin/admin agent add reviewer --github github_read,github_review --budget <USD>
    bin/admin agent webhook reviewer     # prints the webhook secret once
    ```
-2. **Webhook:** on `github_pr`'s App, set the webhook URL
-   `http://<server address>:8644/webhooks/github-pr`, the secret from step 1, and the event
-   "Pull request".
-3. **Start:** open port 8644 in the server's firewall, then
-   `docker compose --profile reviewer up -d agent-reviewer workspace-reviewer`. The reviewer's
-   services are in the `reviewer` Compose profile, so other commands that should include them (such
-   as [Upgrading](#upgrading)) need `--profile reviewer`, or set `COMPOSE_PROFILES=reviewer` in
-   `./.env`.
+2. **Webhook:** `agent-reviewer` publishes 8644 on 127.0.0.1 only, so expose
+   `http://127.0.0.1:8644/webhooks/github-pr` to GitHub (for example, through a reverse proxy on
+   the host). On `github_pr`'s App, set that public URL as the webhook URL, the secret from step 1,
+   and the event "Pull request".
+3. **Start:** `docker compose up -d agent-reviewer workspace-reviewer`.
 4. **Test:** open a PR in one of the reviewer's repositories and watch
    `docker compose logs -f agent-reviewer`. Its task appears 15 minutes after the last event.
 
@@ -413,8 +410,7 @@ keep it short. Hermes reads it when a session starts: use `/new` in Slack, or re
 
 Images are pinned by tag and digest, in `compose.yaml` and the Dockerfiles. Change both, using the
 digest of the tag's multi-platform index (`docker buildx imagetools inspect <image>:<tag>`), run
-`tests/run.sh`, then `docker compose build && docker compose up -d` (with the reviewer, add
-`--profile reviewer` to both, or set `COMPOSE_PROFILES=reviewer`).
+`tests/run.sh`, then `docker compose build && docker compose up -d`.
 
 - **Hermes:** `HERMES_IMAGE` and `image:` under `x-hermes-agent`. Follow the checklist in
   `hermes/config.yaml`: new side tasks must be routed to `fast`, and `_config_version` must match
