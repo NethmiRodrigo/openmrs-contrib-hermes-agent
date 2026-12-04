@@ -282,11 +282,11 @@ also installed on the reviewer's repositories (see [PR reviewer](#pr-reviewer)).
    bin/admin agent add reviewer --github github_read,github_review --budget <USD>
    bin/admin agent webhook reviewer     # prints the webhook secret once
    ```
-2. **Webhook:** `agent-reviewer` publishes 8644 on 127.0.0.1 only, so expose
-   `http://127.0.0.1:8644/webhooks/github-pr` to GitHub (for example, through a reverse proxy on
-   the host). On `github_pr`'s App, set that public URL as the webhook URL, the secret from step 1,
-   and the event "Pull request".
-3. **Start:** `docker compose up -d agent-reviewer workspace-reviewer`.
+2. **Webhook:** on `github_pr`'s App, set the webhook URL
+   `http://<server address>:8644/webhooks/github-pr`, the secret from step 1, and the event
+   "Pull request".
+3. **Start:** open port 8644 in the server's firewall, then
+   `docker compose up -d agent-reviewer workspace-reviewer`.
 4. **Test:** open a PR in one of the reviewer's repositories and watch
    `docker compose logs -f agent-reviewer`. Its task appears 15 minutes after the last event.
 
