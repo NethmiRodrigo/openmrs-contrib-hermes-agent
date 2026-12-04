@@ -102,7 +102,7 @@ compose() {
 }
 
 cleanup() {
-  compose --profile admin --profile reviewer down -v --remove-orphans >/dev/null 2>&1 || true
+  compose --profile admin down -v --remove-orphans >/dev/null 2>&1 || true
   rm -rf "$TEST_WORK"
 }
 trap cleanup EXIT
@@ -250,7 +250,7 @@ agent_field() {
 }
 
 echo "== Setup"
-compose --profile admin --profile reviewer down -v --remove-orphans >/dev/null 2>&1 || true
+compose --profile admin down -v --remove-orphans >/dev/null 2>&1 || true
 # litellm-upstream.yaml, for the reviewer's webhook checks, sends the tier models to fake-anthropic.
 python3 "$root/tests/make_litellm_config.py" "$root/litellm/config.yaml" "$TEST_WORK/litellm.yaml" \
   "$TEST_WORK/litellm-upstream.yaml"
@@ -310,7 +310,7 @@ else
 fi
 
 echo "== Starting LiteLLM"
-compose --profile admin --profile reviewer build admin agent-default workspace-default agent-reviewer workspace-reviewer \
+compose --profile admin build admin agent-default workspace-default agent-reviewer workspace-reviewer \
   github-token >/dev/null
 compose up -d --wait --wait-timeout 180 postgres litellm mcp-atlassian github-token fake-jev fake-atlassian \
   fake-onyx fake-anthropic \
@@ -1053,9 +1053,8 @@ expect "reviewer's .env holds only its key, the workspace host, and the webhook 
   "$(admin_sh 'cut -d= -f1 /agents/reviewer/.env | sort | tr "\n" " "' | sed 's/ $//')"
 expect "reviewer's webhook secret is the one admin printed" "$reviewer_secret" \
   "$(admin_sh "sed -n 's/^WEBHOOK_SECRET=//p' /agents/reviewer/.env")"
-# The reviewer's services start only with their profile.
-if compose --profile reviewer up -d --wait --wait-timeout 180 workspace-reviewer >/dev/null &&
-  compose --profile reviewer up -d --no-deps agent-reviewer >/dev/null; then
+if compose up -d --wait --wait-timeout 180 workspace-reviewer >/dev/null &&
+  compose up -d --no-deps agent-reviewer >/dev/null; then
   pass "reviewer services start"
 else
   fail "reviewer services start"

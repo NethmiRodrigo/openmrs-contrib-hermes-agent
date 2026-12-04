@@ -452,9 +452,6 @@ services:
   # task and posts one COMMENT review per task.
   agent-reviewer:
     <<: *hermes-agent
-    # Only with `--profile reviewer` (or COMPOSE_PROFILES=reviewer): a host without the reviewer
-    # agent has no data or webhook secret for it.
-    profiles: [reviewer]
     depends_on:
       litellm:
         condition: service_healthy
@@ -488,7 +485,6 @@ services:
   # concurrent builds and browsers.
   workspace-reviewer:
     <<: *workspace
-    profiles: [reviewer]
     environment:
       <<: *workspace-environment
       WORKSPACE_IDLE_MINUTES: "10"

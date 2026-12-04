@@ -45,9 +45,6 @@ AGENT_EXTRA_BINDS = {
 # A workspace's cache volume, if not the shared workspace-cache. The reviewer builds untrusted PRs,
 # so it gets its own: a poisoned cache can't reach other agents.
 WORKSPACE_CACHE = {"workspace-reviewer": "reviewer-cache"}
-# Services that only start with a profile: the reviewer needs its agent's data and webhook secret,
-# which a host without a reviewer doesn't have.
-SERVICE_PROFILES = {"agent-reviewer": ["reviewer"], "workspace-reviewer": ["reviewer"]}
 
 
 def marker(secret):
@@ -171,10 +168,6 @@ for name, service in sorted(workspaces.items()):
               f"{subpath!r} also used by {config_subpaths.get(subpath)}")
         config_subpaths[subpath] = name
 
-for name, profiles in sorted(SERVICE_PROFILES.items()):
-    check(f"{name}: not started by default (profile {', '.join(profiles)})",
-          (services.get(name) or {}).get("profiles") == profiles, (services.get(name) or {}).get("profiles"))
-
 for name, service in services.items():
     check(f"{name}: no-new-privileges", "no-new-privileges:true" in (service.get("security_opt") or []),
           service.get("security_opt"))
@@ -190,16 +183,14 @@ for name, service in services.items():
     for secret in secrets(service):
         check(f"{name}: may receive secrets/{secret}", name in SECRET_FILES[secret])
 
-# GitHub must reach the reviewer's webhook, so its port is the one published on all addresses.
+# Every published port is on 127.0.0.1; the operator exposes the reviewer's webhook to GitHub.
 for name, service in sorted(services.items()):
     for port in service.get("ports") or []:
-        if port.get("host_ip") != "127.0.0.1":
-            check(f"{name}: a port on all addresses is only agent-reviewer's 8644",
-                  name == "agent-reviewer" and port.get("target") == 8644 and str(port.get("published")) == "8644", port)
+        check(f"{name}: port bound to 127.0.0.1 only", port.get("host_ip") == "127.0.0.1", port)
 reviewer_ports = services.get("agent-reviewer", {}).get("ports") or []
-check("agent-reviewer: publishes only 8644, on all addresses",
+check("agent-reviewer: publishes only 8644, on 127.0.0.1",
       [(p.get("host_ip") or "0.0.0.0", p.get("target"), str(p.get("published"))) for p in reviewer_ports]
-      == [("0.0.0.0", 8644, "8644")], reviewer_ports)
+      == [("127.0.0.1", 8644, "8644")], reviewer_ports)
 
 admin, litellm, postgres = services.get("admin", {}), services["litellm"], services["postgres"]
 github_token = services.get("github-token", {})
